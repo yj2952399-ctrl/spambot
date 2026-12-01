@@ -125,6 +125,12 @@ BUCKET_PER = 1.8
 # ユーザートークンはチャンネル単位で 5通/5秒
 USER_BUCKET_BURST = 5.0
 USER_BUCKET_PER = 5.0
+# インタラクションのfollowup（返信）はアプリ単位 5通/5秒
+FOLLOWUP_BURST = 5.0
+FOLLOWUP_PER = 5.0
+# コマンドの返答は控えめに
+REPLY_BURST = 3.0
+REPLY_PER = 5.0
 
 SEED_TTL = 14 * 60
 
@@ -393,6 +399,39 @@ def gate_for_seed(seed: dict) -> Bucket:
     return bucket_for(("seedapp", bot.application_id))
 
 # ==============================
+# ✅ インタラクション返信（429に強い）
+# ==============================
+async def safe_reply(interaction: discord.Interaction, text: str,
+                     ephemeral: bool = True, tries: int = 6) -> bool:
+    """defer済みでも未deferでも、必ず何かを返す。429は待って再試行。"""
+    for i in range(tries):
+        try:
+            await bucket_for(("ireply",), REPLY_BURST, REPLY_PER).acquire()
+            if interaction.response.is_done():
+                await interaction.followup.send(text, ephemeral=ephemeral)
+            else:
+                await interaction.response.send_message(text, ephemeral=ephemeral)
+            return True
+        except discord.HTTPException as e:
+            status = getattr(e, "status", 0)
+            if status == 429:
+                wait = float(getattr(e, "retry_after", None) or 1.5)
+                await asyncio.sleep(wait + 0.25 * (i + 1))
+                continue
+            if status in (401, 403, 404):
+                break
+            await asyncio.sleep(0.4 * (i + 1))
+        except Exception as e:
+            print(f"[reply] {type(e).__name__}: {e}")
+            break
+    try:
+        await interaction.edit_original_response(content=text)
+        return True
+    except Exception as e:
+        print(f"[reply] 最終フォールバック失敗: {type(e).__name__}: {e}")
+        return False
+
+# ==============================
 # キープアライブ
 # ==============================
 class _KeepAliveHandler(BaseHTTPRequestHandler):
@@ -556,14 +595,18 @@ class Sender:
         self.label = label
         self.token = token
         self.http = http
-        self.ready = http is not None
+        # http を持っていても、ログインが通るまでは ready にしない
+        self.ready = False
 
     async def login(self):
+        if self.http is None:
+            self.http = discord.http.HTTPClient(token=self.token)
         try:
             await self.http.static_login(self.token, bot=True)
             self.ready = True
             print(f"[pool] {self.label} 参戦")
         except Exception as e:
+            self.ready = False
             print(f"[pool] {self.label} ログイン失敗: {type(e).__name__}: {e}")
 
 class TokenPool:
@@ -573,20 +616,23 @@ class TokenPool:
         self._lock = asyncio.Lock()
 
     def attach_main(self, http):
-        self.senders.append(Sender("main", http=http))
+        main = Sender("main", http=http)
+        main.ready = True
+        self.senders.append(main)
 
     async def add(self, token: str, label: str):
-        s = Sender(label, token=token, http=discord.http.HTTPClient(token=token))
+        s = Sender(label, token=token)
         await s.login()
         if s.ready:
             self.senders.append(s)
         return s
 
     async def pick(self):
-        if not self.senders:
-            return None
         async with self._lock:
-            s = self.senders[self._i % len(self.senders)]
+            ready = [s for s in self.senders if s.ready]
+            if not ready:
+                return None
+            s = ready[self._i % len(ready)]
             self._i += 1
         return s
 
@@ -611,7 +657,7 @@ async def rebuild_pool(user_id: int):
     old = POOLS.get(user_id)
     if old is not None:
         for s in old.senders:
-            if s.http is not bot.http:
+            if s.http is not None and s.http is not bot.http:
                 try:
                     await s.http.close()
                 except Exception:
@@ -1001,6 +1047,8 @@ async def deliver(content, mention, channel, followup, state, roles, embeds=None
         try:
             if ch_id is not None:
                 await bucket_for(("fu", ch_id)).acquire()
+            # followupはアプリ共通の枠を食うので、全体でも絞る
+            await bucket_for(("fuapp",), FOLLOWUP_BURST, FOLLOWUP_PER).acquire()
             await followup.send(
                 content=content, file=file, embeds=embeds or [], allowed_mentions=am
             )
@@ -1273,9 +1321,10 @@ async def on_interaction(interaction: discord.Interaction):
             if s["user_id"] == owner and s["channel_id"] == cid]
 
     if len(mine) >= MAX_SEEDS_PER_CHANNEL:
-        await interaction.edit_original_response(
-            content=f"## ⚠️ **上限 {MAX_SEEDS_PER_CHANNEL}本に達しました。**\n"
-                    f"-# `/seedclear` で解除できます。"
+        await safe_reply(
+            interaction,
+            f"## ⚠️ **上限 {MAX_SEEDS_PER_CHANNEL}本に達しました。**\n"
+            f"-# `/seedclear` で解除できます。",
         )
         return
 
@@ -1306,9 +1355,7 @@ async def on_interaction(interaction: discord.Interaction):
             f"-# 残り {int(SEED_TTL / 60)} 分有効。増やしたら `/spamall` を実行。"
         )
 
-    await interaction.edit_original_response(
-        content=f"🧬 **+{TOKEN_CAPACITY}通** → 残り **{cap_txt}**"
-    )
+    await safe_reply(interaction, f"🧬 **+{TOKEN_CAPACITY}通** → 残り **{cap_txt}**")
 
 # ==============================
 # View（/spam・/spamall）
@@ -1448,10 +1495,10 @@ class SpamAllView(ui.View):
                 chans = await get_sendable_text_channels(guild, me, user, self.owner_id)
                 targets = {ch.id: getattr(ch, "name", str(ch.id)) for ch in chans}
             if not targets:
-                await interaction.followup.send(
+                await safe_reply(
+                    interaction,
                     "## ❌ **送信できるチャンネルがありません。**\n"
                     "`/setignore` を確認するか、`/seed` で対象を絞ってください。",
-                    ephemeral=True,
                 )
                 return
         else:
@@ -1463,7 +1510,7 @@ class SpamAllView(ui.View):
                 )
                 if expired:
                     msg += f"\n⚠️ 期限切れ {len(expired)}本。`/seed` をやり直してください。"
-                await interaction.followup.send(msg, ephemeral=True)
+                await safe_reply(interaction, msg)
                 return
             targets = {cid: names[cid] for cid in by_ch}
 
@@ -1536,6 +1583,21 @@ class SpamAllView(ui.View):
               f"期限切れ={len(expired)}")
         for line in results:
             print(line)
+
+# ==============================
+# 共通エラーハンドラ（「考え中」で固まらせない）
+# ==============================
+@tree.error
+async def on_tree_error(interaction: discord.Interaction, error: Exception):
+    orig = getattr(error, "original", error)
+    print(f"[cmd] {getattr(interaction.command, 'name', '?')} でエラー: "
+          f"{type(orig).__name__}: {orig}")
+    print("".join(traceback.format_exception(type(orig), orig, orig.__traceback__)))
+    await safe_reply(
+        interaction,
+        f"# ❌ **エラー**\n`{type(orig).__name__}: {orig}`\n"
+        f"-# もう一度実行してください。",
+    )
 
 # ==============================
 # /spam
@@ -1765,14 +1827,18 @@ async def cmd_addusertoken(interaction: discord.Interaction, token: str, label: 
 
     c = cfg(interaction.user.id)
     if any(t["token"] == token for t in c["usertokens"]):
-        await interaction.followup.send("# ⚠️ **既に登録済みのトークンです。**", ephemeral=True)
+        await safe_reply(interaction, "# ⚠️ **既に登録済みのトークンです。**")
         return
 
-    me = await user_me(token)
+    try:
+        me = await asyncio.wait_for(user_me(token), timeout=15)
+    except asyncio.TimeoutError:
+        me = None
     if me is None:
-        await interaction.followup.send(
+        await safe_reply(
+            interaction,
             "# ❌ **トークンが無効です。**\n"
-            "Discordの開発者ツール等から取り直してください。", ephemeral=True
+            "Discordの開発者ツール等から取り直してください。",
         )
         return
 
@@ -1783,13 +1849,13 @@ async def cmd_addusertoken(interaction: discord.Interaction, token: str, label: 
     else:
         USERPOOLS[interaction.user.id].append(UserSender(label, token))
 
-    await interaction.followup.send(
+    await safe_reply(
+        interaction,
         f"# ✅ **登録: {label}**\n"
         f"👤 アカウント: {me.get('username')}\n"
         f"🧑 登録数 {len(c['usertokens'])}件\n"
         f"-# {mask(token)}\n"
         f"-# 使うには `/setauto on`",
-        ephemeral=True,
     )
 
 # ==============================
@@ -1955,38 +2021,56 @@ async def cmd_addtoken(interaction: discord.Interaction, token: str, label: str 
     if token.lower().startswith("bot "):
         token = token[4:].strip()
 
-    c = cfg(interaction.user.id)
-    if any(t["token"] == token for t in c["tokens"]):
-        await interaction.followup.send("# ⚠️ **既に登録済みのトークンです。**", ephemeral=True)
-        return
-
-    s = Sender(label or "sub", token=token, http=discord.http.HTTPClient(token=token))
-    await s.login()
-    if not s.ready:
-        try:
-            await s.http.close()
-        except Exception:
-            pass
-        await interaction.followup.send(
-            "# ❌ **ログイン失敗**\nトークンが不正か、Botが無効化されています。", ephemeral=True
-        )
-        return
-
-    name = label
     try:
-        me = await s.http.get_user("@me")
-        name = name or me.name
-    except Exception:
-        name = name or "sub"
+        c = cfg(interaction.user.id)
+        if any(t["token"] == token for t in c["tokens"]):
+            await safe_reply(interaction, "# ⚠️ **既に登録済みのトークンです。**")
+            return
 
-    c["tokens"].append({"token": token, "label": name})
-    save_cfg()
-    get_pool(interaction.user.id).senders.append(s)
-    await interaction.followup.send(
-        f"# ✅ **登録: {name}**\n🛰 現在 {len(c['tokens']) + 1}レーン"
-        f"（メイン込み）\n-# {mask(token)}",
-        ephemeral=True,
-    )
+        # まず軽く検証（HTTPClientを作る前に /users/@me を1発だけ）
+        try:
+            me = await asyncio.wait_for(user_me(token), timeout=15)
+        except asyncio.TimeoutError:
+            me = None
+        if me is None:
+            await safe_reply(
+                interaction,
+                "# ❌ **トークンが無効です。**\n"
+                "Discordの開発者ツール等から取り直してください。",
+            )
+            return
+
+        name = label.strip() or me.get("username") or "sub"
+        s = Sender(name, token=token)
+        try:
+            await asyncio.wait_for(s.login(), timeout=20)
+        except asyncio.TimeoutError:
+            print(f"[addtoken] ログイン タイムアウト: {name}")
+        if not s.ready:
+            if s.http is not None:
+                try:
+                    await s.http.close()
+                except Exception:
+                    pass
+            await safe_reply(
+                interaction,
+                "# ❌ **ログイン失敗**\nトークンが不正か、Botが無効化されています。",
+            )
+            return
+
+        c["tokens"].append({"token": token, "label": name})
+        save_cfg()
+        get_pool(interaction.user.id).senders.append(s)
+        await safe_reply(
+            interaction,
+            f"# ✅ **登録: {name}**\n"
+            f"🛰 現在 {len(c['tokens']) + 1}レーン（メイン込み）\n"
+            f"-# {mask(token)}",
+        )
+    except Exception as e:
+        print(f"[addtoken] 例外: {type(e).__name__}: {e}")
+        traceback.print_exc()
+        await safe_reply(interaction, f"# ❌ **内部エラー**\n`{type(e).__name__}: {e}`")
 
 # ==============================
 # /deltoken
@@ -2009,10 +2093,11 @@ async def cmd_deltoken(interaction: discord.Interaction, number: int):
     for s in list(pool.senders):
         if s.token == item["token"]:
             pool.senders.remove(s)
-            try:
-                await s.http.close()
-            except Exception:
-                pass
+            if s.http is not None:
+                try:
+                    await s.http.close()
+                except Exception:
+                    pass
             break
     await interaction.response.send_message(
         f"# ✅ **削除: {item.get('label') or 'sub'}**\n🛰 残り {len(c['tokens'])}本", ephemeral=True
@@ -2106,14 +2191,14 @@ async def cmd_myroles(interaction: discord.Interaction):
 async def cmd_cleanwh(interaction: discord.Interaction):
     await interaction.response.defer(ephemeral=True)
     if interaction.guild is None:
-        await interaction.followup.send("## ❌ サーバー内で実行してください。", ephemeral=True)
+        await safe_reply(interaction, "## ❌ サーバー内で実行してください。")
         return
     n = await cleanup_webhooks(interaction.guild)
     for lst in SEEDS.values():
         for s in lst:
             s["webhook_id"] = s["webhook_token"] = None
     save_seeds()
-    await interaction.followup.send(f"# ✅ **{n}件のウェブフックを削除しました。**", ephemeral=True)
+    await safe_reply(interaction, f"# ✅ **{n}件のウェブフックを削除しました。**")
 
 # ==============================
 # /myconfig
@@ -2164,7 +2249,7 @@ async def cmd_permcheck(interaction: discord.Interaction):
     await interaction.response.defer(ephemeral=True)
     guild = interaction.guild
     if guild is None:
-        await interaction.followup.send("DMです（判定は常に「つける」）", ephemeral=True)
+        await safe_reply(interaction, "DMです（判定は常に「つける」）")
         return
 
     ch = await _resolve_mention_channel(interaction)
@@ -2204,7 +2289,7 @@ async def cmd_permcheck(interaction: discord.Interaction):
     user_ok = judge_mention_for(ch, user, getattr(interaction, "permissions", None))
     bot_ok = judge_mention_for(ch, me, getattr(interaction, "app_permissions", None))
     lines.append(f"最終: user_ok={user_ok} / bot_ok={bot_ok} / 判定={decide_mention(user_ok, bot_ok)}")
-    await interaction.followup.send("```\n" + "\n".join(lines) + "\n```", ephemeral=True)
+    await safe_reply(interaction, "```\n" + "\n".join(lines) + "\n```")
 
 # ==============================
 # 認証ロール自動付与
@@ -2246,11 +2331,9 @@ async def cmd_getverified(interaction: discord.Interaction):
     await interaction.response.defer(ephemeral=True)
     granted = await auto_grant_verified_role(interaction.guild)
     if granted:
-        await interaction.followup.send(f"# ✅ **付与しました**\n## {', '.join(granted)}", ephemeral=True)
+        await safe_reply(interaction, f"# ✅ **付与しました**\n## {', '.join(granted)}")
     else:
-        await interaction.followup.send(
-            "## ℹ️ **付与できる認証ロールが見つかりませんでした。**", ephemeral=True
-        )
+        await safe_reply(interaction, "## ℹ️ **付与できる認証ロールが見つかりませんでした。**")
 
 # ==============================
 # 起動
