@@ -7,6 +7,7 @@ print("✅ ✅ ✅ プログラム開始！一番最初の行まで到達！")
 #  - 自動モードの対象は seed があればそのch、無ければ送信可能ch全部
 #  - ユーザートークンは名前付きで複数登録・ローテーション
 #  - バケットは アプリ共有 / webhook / ユーザー×チャンネル で分離
+#  - discord.py 2.6.2 の HTTPClient API（loop必須 / tokenはstatic_login / params方式）に追従
 # ============================================================
 
 import io
@@ -67,7 +68,7 @@ def generate_gif() -> Optional[bytes]:
                 print(f"[GIF生成] ⚠️ {path} 読み込み失敗: {type(e).__name__}: {e}")
 
         if font is None:
-            print("[GIF生成] ❌ フォントなし → GIFなしで続行")
+            print("[GIF生成] ❌ フォントなし → GIFなしで継続")
             return None
 
         frames = []
@@ -468,6 +469,21 @@ def _accepts(fn, name: str) -> bool:
         return False
 
 async def http_send(http, ch_id: int, content: str, file, allowed, embeds=None):
+    """discord.py 2.4+（params 方式）と 2.3 以前（content 方式）の両対応。"""
+
+    # --- 2.4+ : send_message(channel_id, *, params) ---
+    if _accepts(http.send_message, "params"):
+        kw = {"file": file} if file is not None else {}
+        with discord.http.handle_message_parameters(
+            content=content or "",
+            allowed_mentions=allowed,
+            embeds=embeds or [],
+            **kw,
+        ) as params:
+            await http.send_message(ch_id, params=params)
+        return
+
+    # --- 2.3 以前 : send_message(channel_id, content, ...) ---
     kw = {}
     if _accepts(http.send_message, "allowed_mentions"):
         kw["allowed_mentions"] = allowed
@@ -615,12 +631,12 @@ class Sender:
         self.ready = False
 
     async def login(self):
+        # discord.py の HTTPClient は __init__ に token を取らない（loop が必須の位置引数）。
+        # トークンは static_login() で渡す。接頭辞 "Bot " は static_login 側が付ける。
         if self.http is None:
-            self.http = discord.http.HTTPClient(token=self.token)
-        # ヘッダが必ず "Bot <token>" になるように先に立てる
-        self.http.bot_token = True
+            self.http = discord.http.HTTPClient(asyncio.get_running_loop())
         try:
-            await self.http.static_login(self.token, bot=True)
+            await self.http.static_login(self.token)
             self.ready = True
             print(f"[pool] {self.label} 参戦")
         except Exception as e:
@@ -2311,8 +2327,9 @@ async def cmd_permcheck(interaction: discord.Interaction):
     lines.append(f"総容量: {sum(seed_remaining(s) for s in user_seeds(interaction.guild_id, interaction.user.id))}")
     lines.append(f"実行中: {active_of(interaction.user.id)}")
     lines.append(f"webhook使用可否: {'可' if getattr(guild, 'me', None) else '不可（外部モード）'}")
-    lines.append(f"http.send_files: {hasattr(bot.http, 'send_files')} / send_file: {hasattr(bot.http, 'send_file')}")
-    lines.append(f"send_message(content kw): {_accepts(bot.http.send_message, 'content')}")
+    lines.append(f"send_message: params方式={_accepts(bot.http.send_message, 'params')} / "
+                 f"content方式={_accepts(bot.http.send_message, 'content')}")
+    lines.append(f"discord.py: {discord.__version__}")
     user_ok = judge_mention_for(ch, user, getattr(interaction, "permissions", None))
     bot_ok = judge_mention_for(ch, me, getattr(interaction, "app_permissions", None))
     lines.append(f"最終: user_ok={user_ok} / bot_ok={bot_ok} / 判定={decide_mention(user_ok, bot_ok)}")
