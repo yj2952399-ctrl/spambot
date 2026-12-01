@@ -556,6 +556,7 @@ async def user_send(token: str, ch_id: int, content: str, file=None,
         return "retry"
 
 async def user_me(token: str) -> Optional[dict]:
+    """ユーザートークン検証（接頭辞なし）"""
     try:
         async with http_session().get(
             f"{API_BASE}/users/@me",
@@ -566,6 +567,21 @@ async def user_me(token: str) -> Optional[dict]:
             return await r.json()
     except Exception:
         return None
+
+async def _bot_me(token: str) -> tuple[int, Optional[dict]]:
+    """Botトークン検証（"Bot " 接頭辞つき）
+    200=OK / 401,403=無効 / 429=混雑 / 0=通信失敗"""
+    try:
+        async with http_session().get(
+            f"{API_BASE}/users/@me",
+            headers={"Authorization": f"Bot {token}", "User-Agent": USER_UA},
+        ) as r:
+            if r.status != 200:
+                return r.status, None
+            return 200, await r.json()
+    except Exception as e:
+        print(f"[bot_me] {type(e).__name__}: {e}")
+        return 0, None
 
 class UserSender:
     def __init__(self, label: str, token: str):
@@ -601,6 +617,8 @@ class Sender:
     async def login(self):
         if self.http is None:
             self.http = discord.http.HTTPClient(token=self.token)
+        # ヘッダが必ず "Bot <token>" になるように先に立てる
+        self.http.bot_token = True
         try:
             await self.http.static_login(self.token, bot=True)
             self.ready = True
@@ -1838,7 +1856,8 @@ async def cmd_addusertoken(interaction: discord.Interaction, token: str, label: 
         await safe_reply(
             interaction,
             "# ❌ **トークンが無効です。**\n"
-            "Discordの開発者ツール等から取り直してください。",
+            "Discordの開発者ツール等から取り直してください。\n"
+            "-# Botトークンは `/addtoken` の方です。",
         )
         return
 
@@ -2027,17 +2046,25 @@ async def cmd_addtoken(interaction: discord.Interaction, token: str, label: str 
             await safe_reply(interaction, "# ⚠️ **既に登録済みのトークンです。**")
             return
 
-        # まず軽く検証（HTTPClientを作る前に /users/@me を1発だけ）
+        # まず軽く検証（Botトークンなので "Bot " 接頭辞つきで1発だけ）
+        status, me = 0, None
         try:
-            me = await asyncio.wait_for(user_me(token), timeout=15)
+            status, me = await asyncio.wait_for(_bot_me(token), timeout=15)
         except asyncio.TimeoutError:
-            me = None
-        if me is None:
-            await safe_reply(
-                interaction,
-                "# ❌ **トークンが無効です。**\n"
-                "Discordの開発者ツール等から取り直してください。",
-            )
+            status = 0
+
+        if status != 200:
+            if status in (401, 403):
+                msg = ("# ❌ **トークンが無効です。**\n"
+                       "Botタブの Token をコピーしているか確認してください。\n"
+                       "-# ユーザートークンは `/addusertoken` の方です。")
+            elif status == 429:
+                msg = ("# ⏳ **Discordが混雑しています。**\n"
+                       "数十秒おいて、もう一度実行してください。")
+            else:
+                msg = (f"# ❌ **検証に失敗しました**（HTTP {status or 'タイムアウト'}）\n"
+                       "もう一度実行してください。")
+            await safe_reply(interaction, msg)
             return
 
         name = label.strip() or me.get("username") or "sub"
