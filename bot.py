@@ -12,6 +12,7 @@ print("✅ ✅ ✅ プログラム開始！一番最初の行まで到達！")
 #  - 死んだレーンは (レーン×チャンネル) 単位でTTL付き回避。全滅時は webhook→followup へ退避
 #  - /fixpool で鯖に居ない・無効なレーンを実体ごと削除
 #  - 速度重視: webhookを3本ローテで使い、followupの余計なバケットを撤去
+#  - webhook作成はチャンネル単位で直列化し、送信前に必ず温める（初弾を待たせない）
 # ============================================================
 
 import io
@@ -781,11 +782,34 @@ async def drop_sender(pool: TokenPool, token: str) -> bool:
 # ==============================
 # ウェブフック（Botが鯖にいる時だけ使う）
 #  - 1chに複数本持ってローテさせる（1本あたり 5通/2秒）
+#  - 作成はチャンネル単位で直列化（同時作成でレートを食い潰さない）
 # ==============================
 _wh_pool: dict[int, list[discord.Webhook]] = {}
 _wh_rr: dict[int, int] = {}
+_wh_locks: dict[int, asyncio.Lock] = {}
 _wh_dead: set[int] = set()
 _wh_unsupported = False
+
+async def _ensure_webhooks(cid: int, channel) -> list:
+    """1chぶんのwebhookを必要数そろえる。作成はチャンネル単位で直列化する。"""
+    lst = _wh_pool.setdefault(cid, [])
+    if len(lst) >= WEBHOOKS_PER_CHANNEL:
+        return lst
+    lock = _wh_locks.get(cid)
+    if lock is None:
+        lock = _wh_locks[cid] = asyncio.Lock()
+    async with lock:
+        while len(lst) < WEBHOOKS_PER_CHANNEL:
+            try:
+                wh = await channel.create_webhook(name="raid")
+            except discord.Forbidden:
+                _wh_dead.add(cid)
+                break
+            except Exception as e:
+                print(f"[wh] 作成失敗: {type(e).__name__}: {e}")
+                break
+            lst.append(wh)
+    return lst
 
 async def get_webhook(channel):
     cid = getattr(channel, "id", None)
@@ -795,22 +819,9 @@ async def get_webhook(channel):
     if guild is None or getattr(guild, "me", None) is None:
         return None
 
-    lst = _wh_pool.get(cid)
-    if lst is None:
-        lst = []
-        _wh_pool[cid] = lst
-
-    while len(lst) < WEBHOOKS_PER_CHANNEL:
-        try:
-            wh = await channel.create_webhook(name="raid")
-        except discord.Forbidden:
-            _wh_dead.add(cid)
-            break
-        except Exception as e:
-            print(f"[wh] 作成失敗: {type(e).__name__}: {e}")
-            break
-        lst.append(wh)
-
+    lst = _wh_pool.get(cid) or []
+    if len(lst) < WEBHOOKS_PER_CHANNEL:
+        lst = await _ensure_webhooks(cid, channel)
     if not lst:
         return None
     i = _wh_rr.get(cid, 0)
@@ -819,10 +830,16 @@ async def get_webhook(channel):
 
 async def warm_webhooks(channel, count: int = WEBHOOKS_PER_CHANNEL):
     """送信前にwebhookを先に用意しておく（初弾の待ちを無くす）"""
-    for _ in range(count):
-        wh = await get_webhook(channel)
-        if wh is None:
-            break
+    cid = getattr(channel, "id", None)
+    if cid is None or cid in _wh_dead or _wh_unsupported:
+        return
+    guild = getattr(channel, "guild", None)
+    if guild is None or getattr(guild, "me", None) is None:
+        return
+    try:
+        await _ensure_webhooks(cid, channel)
+    except Exception as e:
+        print(f"[wh] 事前作成失敗: {type(e).__name__}: {e}")
 
 async def cleanup_webhooks(guild):
     n = 0
@@ -833,6 +850,7 @@ async def cleanup_webhooks(guild):
                     await wh.delete()
                     n += 1
                     _wh_pool.pop(ch.id, None)
+                    _wh_locks.pop(ch.id, None)
         except Exception:
             continue
     _wh_dead.clear()
@@ -1094,7 +1112,7 @@ def build_body(guild, mention: bool, roles: list[int]) -> str:
     if roles:
         head += f"<@&{random.choice(roles)}>\n"
     body = build_advertisement_text(guild)
-    return head + body + "\n​\n" + body
+    return head + body + "\n\u200b\n" + body
 
 def build_embeds(guild) -> list[discord.Embed]:
     out = []
@@ -1235,7 +1253,12 @@ async def run_spam(channel, followup, guild, count, mention, state, roles):
         fail += 1
         note(state, "task-fail", "[送信] ❌ 全候補失敗のメッセージあり")
 
-    await asyncio.gather(*(one(i) for i in range(count)))
+    # 1通目だけ直列で撃って直送レーンの生死を確定 → 2通目以降は経路確定後に並列
+    if count > 0:
+        await one(0)
+    rest = [one(i) for i in range(1, count)]
+    if rest:
+        await asyncio.gather(*rest)
     print(f"[送信完了] 成功={ok} 失敗={fail}")
     return ok, fail
 
@@ -1515,6 +1538,13 @@ class SpamView(ui.View):
             )
             return
 
+        # 何より先にACK（3秒を超えると 404 Unknown interaction になる）
+        try:
+            await interaction.response.defer(ephemeral=False)
+        except Exception as e:
+            print(f"[ボタン] defer失敗: {type(e).__name__}: {e}")
+            return
+
         guild = interaction.guild
         channel = await _resolve_mention_channel(interaction) if guild else interaction.channel
         count = self.count
@@ -1526,20 +1556,15 @@ class SpamView(ui.View):
         caps = channel_caps(channel, me, interaction.user) if guild else {"send": True, "attach": True}
 
         pool = get_pool(self.owner_id)
-        native = bool(me) and channel is not None and caps["send"]
+        cid = getattr(channel, "id", None)
         use_webhook = bool(me) and channel is not None and caps["send"]
+        native = use_webhook and bool(pool.candidates(cid))
         state = new_state(native, caps["attach"], power,
                           allow_followup=True, webhook=use_webhook, interval=c["interval"])
         state["pool"] = pool
 
         senders = alive_usersenders(self.owner_id)
         use_auto = bool(c["auto"]) and bool(senders)
-
-        try:
-            await interaction.response.defer(ephemeral=False)
-        except Exception as e:
-            print(f"[ボタン] defer失敗: {type(e).__name__}: {e}")
-            return
 
         if use_auto:
             print(f"[開始] 回数={count} 経路=user{len(senders)} 火力={power}")
@@ -1550,17 +1575,19 @@ class SpamView(ui.View):
                 traceback.print_exc()
             return
 
-        cid = getattr(channel, "id", None)
-        lanes = len(pool.candidates(cid))
-        if not native:
-            count = min(count, TOKEN_CAPACITY)
-
-        # 初弾の待ちを作らないようwebhookを先に用意
-        if use_webhook and not lanes:
+        # 直送が死んでいても webhook を毎回そろえておく（初弾を待たせない）
+        if use_webhook:
             try:
                 await warm_webhooks(channel)
             except Exception:
                 pass
+
+        lanes = len(pool.candidates(cid))
+        if not lanes:
+            state["native"] = False
+        # webhookがあるなら5通で頭打ちにしない
+        if not native and not use_webhook:
+            count = min(count, TOKEN_CAPACITY)
 
         route = f"直送{lanes}レーン" if lanes else ("webhook" if use_webhook else f"followup(最大{TOKEN_CAPACITY}通)")
         print(f"[開始] 回数={count} 経路={route} 火力={power}")
@@ -2502,6 +2529,7 @@ async def cmd_cleanwh(interaction: discord.Interaction):
         return
     n = await cleanup_webhooks(interaction.guild)
     _wh_pool.clear()
+    _wh_locks.clear()
     for lst in SEEDS.values():
         for s in lst:
             s["webhook_id"] = s["webhook_token"] = None
