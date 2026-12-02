@@ -9,6 +9,8 @@ print("✅ ✅ ✅ プログラム開始！一番最初の行まで到達！")
 #  - バケットは アプリ共有 / webhook / ユーザー×チャンネル で分離
 #  - discord.py 2.6.2 の HTTPClient API（loop必須 / tokenはstatic_login / params方式）に追従
 #  - サブBotトークンは 番号 / 名前 / 一括 で解除できる
+#  - 送れないレーンは (レーン×チャンネル) 単位で自動回避し、全滅時はfollowupへ退避
+#  - /fixpool で鯖に居ない・無効なレーンを実体ごと削除
 # ============================================================
 
 import io
@@ -628,8 +630,11 @@ class Sender:
         self.label = label
         self.token = token
         self.http = http
+        self.user_id: Optional[int] = None
         # http を持っていても、ログインが通るまでは ready にしない
         self.ready = False
+        # 401/403 等で使えないと判明したら False（トークン自体の失効）
+        self.ok = True
 
     async def login(self):
         # discord.py の HTTPClient は __init__ に token を取らない（loop が必須の位置引数）。
@@ -637,7 +642,8 @@ class Sender:
         if self.http is None:
             self.http = discord.http.HTTPClient(asyncio.get_running_loop())
         try:
-            await self.http.static_login(self.token)
+            me = await self.http.static_login(self.token)
+            self.user_id = getattr(me, "id", None)
             self.ready = True
             print(f"[pool] {self.label} 参戦")
         except Exception as e:
@@ -649,6 +655,8 @@ class TokenPool:
         self.senders: list[Sender] = []
         self._i = 0
         self._lock = asyncio.Lock()
+        # (レーン名, チャンネルID) 単位で送れない組を記録
+        self._dead: set[tuple[str, int]] = set()
 
     def attach_main(self, http):
         main = Sender("main", http=http)
@@ -662,9 +670,19 @@ class TokenPool:
             self.senders.append(s)
         return s
 
-    async def pick(self):
+    def candidates(self, channel_id) -> list[Sender]:
+        return [s for s in self.senders
+                if s.ready and s.ok and (s.label, channel_id) not in self._dead]
+
+    def clear_dead(self, channel_id: Optional[int] = None):
+        if channel_id is None:
+            self._dead.clear()
+            return
+        self._dead = {k for k in self._dead if k[1] != channel_id}
+
+    async def pick(self, channel_id=None):
         async with self._lock:
-            ready = [s for s in self.senders if s.ready]
+            ready = self.candidates(channel_id)
             if not ready:
                 return None
             s = ready[self._i % len(ready)]
@@ -672,11 +690,37 @@ class TokenPool:
         return s
 
     async def send(self, channel_id, content, file, allowed, embeds=None):
-        s = await self.pick()
-        if s is None:
-            raise RuntimeError("sender exhausted")
-        await bucket_for((s.label, channel_id)).acquire()
-        await http_send(s.http, channel_id, content, file, allowed, embeds)
+        """送れるレーンが尽きるまで順に試す。全滅なら最後の例外を投げる。"""
+        async with self._lock:
+            alive = self.candidates(channel_id)
+            if not alive:
+                raise RuntimeError("sender exhausted")
+            n = len(alive)
+            ordered = [alive[(self._i + k) % n] for k in range(n)]
+            self._i += 1
+
+        last: Optional[Exception] = None
+        for s in ordered:
+            await bucket_for((s.label, channel_id)).acquire()
+            try:
+                await http_send(s.http, channel_id, content, file, allowed, embeds)
+                return s
+            except (AttributeError, TypeError):
+                # API不一致はレーン固有ではないので即座に上位へ
+                raise
+            except discord.HTTPException as e:
+                status = getattr(e, "status", 0)
+                last = e
+                if status == 429:
+                    await asyncio.sleep(float(getattr(e, "retry_after", None) or 0.5) + 0.05)
+                    continue
+                if status == 401:
+                    s.ok = False
+                    print(f"[pool] {s.label} 失効 → 全chから除外")
+                else:
+                    self._dead.add((s.label, channel_id))
+                    print(f"[pool] {s.label} 送信不可 (HTTP {status or '?'}) → 次のレーンへ")
+        raise last or RuntimeError("sender exhausted")
 
 POOLS: dict[int, TokenPool] = {}
 
@@ -1068,7 +1112,7 @@ async def deliver(content, mention, channel, followup, state, roles, embeds=None
             return True
         except discord.Forbidden:
             state["native"] = False
-            note(state, "no-native", "[送信] ⚠️ チャンネル直送は不可")
+            note(state, "no-native", "[送信] ⚠️ 全レーンで直送不可")
         except (AttributeError, TypeError) as e:
             state["native"] = False
             note(state, "bad-native", f"[送信] ⚠️ 直送API不一致 → followupへ: {type(e).__name__}: {e}")
@@ -1083,10 +1127,11 @@ async def deliver(content, mention, channel, followup, state, roles, embeds=None
         if wh is not None:
             try:
                 await bucket_for(("wh", ch_id)).acquire()
-                await wh.send(
-                    content=content, embeds=embeds or [], allowed_mentions=am,
-                    username="TOISHIN", wait=False,
-                )
+                kw = {"content": content, "embeds": embeds or [],
+                      "allowed_mentions": am, "username": "TOISHIN", "wait": False}
+                if file is not None:
+                    kw["file"] = file
+                await wh.send(**kw)
                 return True
             except Exception as e:
                 note(state, f"wh:{type(e).__name__}", f"[送信] ⚠️ wh {type(e).__name__}: {e}")
@@ -1097,9 +1142,11 @@ async def deliver(content, mention, channel, followup, state, roles, embeds=None
                 await bucket_for(("fu", ch_id)).acquire()
             # followupはアプリ共通の枠を食うので、全体でも絞る
             await bucket_for(("fuapp",), FOLLOWUP_BURST, FOLLOWUP_PER).acquire()
-            await followup.send(
-                content=content, file=file, embeds=embeds or [], allowed_mentions=am
-            )
+            kw = {"content": content, "embeds": embeds or [], "allowed_mentions": am}
+            # file=None をそのまま渡すと handle_message_parameters が落ちるので条件付き
+            if file is not None:
+                kw["file"] = file
+            await followup.send(**kw)
             return True
         except discord.Forbidden:
             state["allow_followup"] = False
@@ -1461,7 +1508,7 @@ class SpamView(ui.View):
         if not native:
             count = min(count, TOKEN_CAPACITY)
 
-        lanes = f"直送{len(pool.senders)}レーン" if native else f"followup(最大{TOKEN_CAPACITY}通)"
+        lanes = f"直送{len(pool.candidates(getattr(channel, 'id', None)))}レーン" if native else f"followup(最大{TOKEN_CAPACITY}通)"
         print(f"[開始] 回数={count} 経路={lanes} 火力={power}")
         try:
             await run_spam(channel, interaction.followup, guild, count,
@@ -1665,7 +1712,8 @@ async def cmd_spam(interaction: discord.Interaction, everyone: Optional[str] = N
     if interaction.guild and me is None and not c["auto"]:
         warn = f"\n## ⚠️ **外部モード（followupのみ・最大{TOKEN_CAPACITY}通）**"
 
-    lanes = len(get_pool(interaction.user.id).senders)
+    pool = get_pool(interaction.user.id)
+    lanes = len(pool.candidates(getattr(interaction.channel, "id", None)))
     users = len(alive_usersenders(interaction.user.id))
     route = f"🧑 自動 {users}アカウント" if c["auto"] and users else f"🛰 {lanes}レーン"
     await interaction.response.send_message(
@@ -2115,6 +2163,16 @@ async def cmd_addtoken(interaction: discord.Interaction, token: str, label: str 
             )
             return
 
+        # この鯖に居るか確認（居ないと毎回403で詰まるので警告）
+        note_txt = ""
+        if interaction.guild_id is not None and s.user_id is not None:
+            try:
+                await s.http.get_member(interaction.guild_id, s.user_id)
+            except discord.NotFound:
+                note_txt = "\n## ⚠️ **このBotはまだこの鯖に居ません。**\n-# 招待するか `/fixpool` で外してください。"
+            except Exception:
+                pass
+
         c["tokens"].append({"token": token, "label": name})
         save_cfg()
         get_pool(interaction.user.id).senders.append(s)
@@ -2122,7 +2180,7 @@ async def cmd_addtoken(interaction: discord.Interaction, token: str, label: str 
             interaction,
             f"# ✅ **登録: {name}**\n"
             f"🛰 現在 {len(c['tokens']) + 1}レーン（メイン込み）\n"
-            f"-# {mask(token)}",
+            f"-# {mask(token)}{note_txt}",
         )
     except Exception as e:
         print(f"[addtoken] 例外: {type(e).__name__}: {e}")
@@ -2210,6 +2268,71 @@ async def cmd_cleartokens(interaction: discord.Interaction):
     )
 
 # ==============================
+# /fixpool
+# ==============================
+@tree.command(name="fixpool", description="登録トークンを再検証し、無効/未参加のレーンを外します")
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+async def cmd_fixpool(interaction: discord.Interaction):
+    await interaction.response.defer(ephemeral=True)
+    c = cfg(interaction.user.id)
+    if not c["tokens"]:
+        await safe_reply(interaction, "# ℹ️ **点検するサブトークンがありません。**")
+        return
+
+    gid = interaction.guild_id
+    removed: list[str] = []
+    kept: list[str] = []
+
+    for item in list(c["tokens"]):
+        label = item.get("label") or "sub"
+        s = Sender(label, token=item["token"])
+        try:
+            await asyncio.wait_for(s.login(), timeout=15)
+        except asyncio.TimeoutError:
+            pass
+
+        reason = None
+        if not s.ready:
+            reason = "トークン失効/ログイン不可"
+        elif gid is not None and s.user_id is not None:
+            try:
+                await s.http.get_member(gid, s.user_id)
+            except discord.NotFound:
+                reason = "この鯖に未参加"
+            except discord.Forbidden:
+                reason = "権限不足"
+            except Exception as e:
+                print(f"[fixpool] 確認失敗 {label}: {type(e).__name__}: {e}")
+
+        if s.http is not None:
+            try:
+                await s.http.close()
+            except Exception:
+                pass
+
+        if reason:
+            c["tokens"].remove(item)
+            removed.append(f"・{label}（{reason}）")
+        else:
+            kept.append(f"・{label}")
+
+    save_cfg()
+    await rebuild_pool(interaction.user.id)
+
+    lines = ["# 🧹 レーン点検"]
+    if removed:
+        lines.append("## ❌ 除外")
+        lines.extend(removed)
+    if kept:
+        lines.append("## ✅ 維持")
+        lines.extend(kept)
+    if not removed:
+        lines.append("-# 除外したレーンはありません。")
+    lines.append(f"\n🛰 稼働 {len(get_pool(interaction.user.id).senders)}レーン（メイン込み）")
+    await safe_reply(interaction, "\n".join(lines))
+
+# ==============================
 # /mytokens
 # ==============================
 @tree.command(name="mytokens", description="登録したトークンを一覧表示します")
@@ -2222,12 +2345,24 @@ async def cmd_mytokens(interaction: discord.Interaction):
             "# ℹ️ **登録トークンなし（メインのみで稼働）**", ephemeral=True
         )
         return
-    lines = [f"{i}. {t.get('label') or 'sub'} — `{mask(t['token'])}`"
+    pool = get_pool(interaction.user.id)
+
+    def state_of(token: str) -> str:
+        s = next((x for x in pool.senders if x.token == token), None)
+        if s is None:
+            return "未接続"
+        if not s.ready:
+            return "ログイン不可"
+        if not s.ok:
+            return "失効"
+        return "OK"
+
+    lines = [f"{i}. {t.get('label') or 'sub'} — `{mask(t['token'])}` [{state_of(t['token'])}]"
              for i, t in enumerate(c["tokens"], 1)]
     await interaction.response.send_message(
         "# 🛰 登録レーン\n" + "\n".join(lines)
         + f"\n\n合計 {len(c['tokens']) + 1}レーン（メイン込み）"
-        + "\n-# 解除: `/deltoken` / `/deltokenbylabel` / `/cleartokens`",
+        + "\n-# 解除: `/deltoken` / `/deltokenbylabel` / `/cleartokens` / 点検: `/fixpool`",
         ephemeral=True,
     )
 
@@ -2370,8 +2505,10 @@ async def cmd_permcheck(interaction: discord.Interaction):
             return f"{label}: ERR {type(e).__name__}: {e}"
 
     c = cfg(interaction.user.id)
+    pool = get_pool(interaction.user.id)
+    cid = getattr(ch, "id", None)
     lines = [
-        f"channel: {ch} ({type(ch).__name__}) id={getattr(ch, 'id', None)}",
+        f"channel: {ch} ({type(ch).__name__}) id={cid}",
         f"user: {user} ({type(user).__name__})",
         f"bot: {me} ({type(me).__name__})",
         f"guild.me: {getattr(guild, 'me', None)}",
@@ -2394,8 +2531,8 @@ async def cmd_permcheck(interaction: discord.Interaction):
     lines.append(f"send_message: params方式={_accepts(bot.http.send_message, 'params')} / "
                  f"content方式={_accepts(bot.http.send_message, 'content')}")
     lines.append(f"discord.py: {discord.__version__}")
-    lines.append(f"プール: {len(get_pool(interaction.user.id).senders)}レーン / "
-                 f"ready={sum(1 for s in get_pool(interaction.user.id).senders if s.ready)}")
+    lines.append(f"プール: 全{len(pool.senders)}レーン / このchで使用可={len(pool.candidates(cid))} / "
+                 f"回避中={len([k for k in pool._dead if k[1] == cid])}")
     user_ok = judge_mention_for(ch, user, getattr(interaction, "permissions", None))
     bot_ok = judge_mention_for(ch, me, getattr(interaction, "app_permissions", None))
     lines.append(f"最終: user_ok={user_ok} / bot_ok={bot_ok} / 判定={decide_mention(user_ok, bot_ok)}")
