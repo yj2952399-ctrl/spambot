@@ -11,8 +11,7 @@ print("✅ ✅ ✅ プログラム開始！一番最初の行まで到達！")
 #  - サブBotトークンは 番号 / 名前 / 一括 で解除できる
 #  - 死んだレーンは (レーン×チャンネル) 単位でTTL付き回避。全滅時は webhook→followup へ退避
 #  - /fixpool で鯖に居ない・無効なレーンを実体ごと削除
-#  - 速度重視: webhookを3本ローテで使い、followupの余計なバケットを撤去
-#  - webhook作成はチャンネル単位で直列化し、送信前に必ず温める（初弾を待たせない）
+#  - 速度重視: 確認動作なしで最初から全弾並列。webhookは必要時に遅延生成
 #  - /bomb: 外部モード専用の弾倉。🧺1回で5発、ch横断で共有、🚀で全ch一斉
 #  - コマンドは必ず先にdefer（3秒超えの10062 Unknown interaction を防ぐ）
 # ============================================================
@@ -396,13 +395,10 @@ def stock_live(user_id: int) -> list[tuple[float, discord.Interaction]]:
 def stock_put(user_id: int, interaction: discord.Interaction, shots: int) -> int:
     items = stock_live(user_id)
     now = time.monotonic()
-    for _ in range(shorts_guard(shots)):
+    for _ in range(max(1, int(shots))):
         items.append((now, interaction))
     STOCK[user_id] = items
     return len(items)
-
-def shorts_guard(n: int) -> int:
-    return max(1, int(n))
 
 # ==============================
 # ✅ 送信バケット
@@ -843,6 +839,7 @@ async def drop_sender(pool: TokenPool, token: str) -> bool:
 # ウェブフック（Botが鯖にいる時だけ使う）
 #  - 1chに複数本持ってローテさせる（1本あたり 5通/2秒）
 #  - 作成はチャンネル単位で直列化（同時作成でレートを食い潰さない）
+#  - 事前温めはしない（初弾の前に待ちが入るため）
 # ==============================
 _wh_pool: dict[int, list[discord.Webhook]] = {}
 _wh_rr: dict[int, int] = {}
@@ -887,19 +884,6 @@ async def get_webhook(channel):
     i = _wh_rr.get(cid, 0)
     _wh_rr[cid] = i + 1
     return lst[i % len(lst)]
-
-async def warm_webhooks(channel, count: int = WEBHOOKS_PER_CHANNEL):
-    """送信前にwebhookを先に用意しておく（初弾の待ちを無くす）"""
-    cid = getattr(channel, "id", None)
-    if cid is None or cid in _wh_dead or _wh_unsupported:
-        return
-    guild = getattr(channel, "guild", None)
-    if guild is None or getattr(guild, "me", None) is None:
-        return
-    try:
-        await _ensure_webhooks(cid, channel)
-    except Exception as e:
-        print(f"[wh] 事前作成失敗: {type(e).__name__}: {e}")
 
 async def cleanup_webhooks(guild):
     n = 0
@@ -1294,7 +1278,7 @@ async def deliver(content, mention, channel, followup, state, roles, embeds=None
     return False
 
 # ==============================
-# ✅ バースト送信（/spam）
+# ✅ バースト送信（/spam・全弾を最初から並列）
 # ==============================
 async def run_spam(channel, followup, guild, count, mention, state, roles):
     body = build_body(guild, mention, roles)
@@ -1325,12 +1309,7 @@ async def run_spam(channel, followup, guild, count, mention, state, roles):
         fail += 1
         note(state, "task-fail", "[送信] ❌ 全候補失敗のメッセージあり")
 
-    # 1通目だけ直列で撃って経路の生死を確定 → 2通目以降は確定後に並列
-    if count > 0:
-        await one(0)
-    rest = [one(i) for i in range(1, count)]
-    if rest:
-        await asyncio.gather(*rest)
+    await asyncio.gather(*(one(i) for i in range(count)))
     print(f"[送信完了] 成功={ok} 失敗={fail}")
     return ok, fail
 
@@ -1687,13 +1666,6 @@ class SpamView(ui.View):
                 print(f"[ボタン] 送信例外: {type(e).__name__}: {e}")
                 traceback.print_exc()
             return
-
-        # 直送が死んでいても webhook を毎回そろえておく（初弾を待たせない）
-        if use_webhook:
-            try:
-                await warm_webhooks(channel)
-            except Exception:
-                pass
 
         lanes = len(pool.candidates(cid)) if native else 0
         if not native and not use_webhook:
