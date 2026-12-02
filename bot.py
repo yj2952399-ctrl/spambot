@@ -8,6 +8,7 @@ print("✅ ✅ ✅ プログラム開始！一番最初の行まで到達！")
 #  - ユーザートークンは名前付きで複数登録・ローテーション
 #  - バケットは アプリ共有 / webhook / ユーザー×チャンネル で分離
 #  - discord.py 2.6.2 の HTTPClient API（loop必須 / tokenはstatic_login / params方式）に追従
+#  - サブBotトークンは 番号 / 名前 / 一括 で解除できる
 # ============================================================
 
 import io
@@ -706,6 +707,19 @@ def mask(token: str) -> str:
     if len(token) <= 12:
         return token[:4] + "…"
     return f"{token[:6]}…{token[-4:]}"
+
+async def drop_sender(pool: TokenPool, token: str) -> bool:
+    """プールから該当トークンの送信元を外し、HTTPクライアントを閉じる。"""
+    for s in list(pool.senders):
+        if s.token == token:
+            pool.senders.remove(s)
+            if s.http is not None and s.http is not bot.http:
+                try:
+                    await s.http.close()
+                except Exception:
+                    pass
+            return True
+    return False
 
 # ==============================
 # ウェブフック（Botが鯖にいる時だけ使う）
@@ -2118,7 +2132,7 @@ async def cmd_addtoken(interaction: discord.Interaction, token: str, label: str 
 # ==============================
 # /deltoken
 # ==============================
-@tree.command(name="deltoken", description="登録したトークンを削除します")
+@tree.command(name="deltoken", description="番号を指定して登録したトークンを解除します")
 @app_commands.allowed_installs(guilds=True, users=True)
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 @app_commands.describe(number="番号（/mytokens で確認）")
@@ -2131,19 +2145,68 @@ async def cmd_deltoken(interaction: discord.Interaction, number: int):
         return
     item = c["tokens"].pop(number - 1)
     save_cfg()
-
-    pool = get_pool(interaction.user.id)
-    for s in list(pool.senders):
-        if s.token == item["token"]:
-            pool.senders.remove(s)
-            if s.http is not None:
-                try:
-                    await s.http.close()
-                except Exception:
-                    pass
-            break
+    await drop_sender(get_pool(interaction.user.id), item["token"])
     await interaction.response.send_message(
         f"# ✅ **削除: {item.get('label') or 'sub'}**\n🛰 残り {len(c['tokens'])}本", ephemeral=True
+    )
+
+# ==============================
+# /deltokenbylabel
+# ==============================
+@tree.command(name="deltokenbylabel", description="名前を指定してサブBotトークンを解除します")
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+@app_commands.describe(label="解除する表示名（/mytokens の名前・部分一致可）")
+async def cmd_deltokenbylabel(interaction: discord.Interaction, label: str):
+    await interaction.response.defer(ephemeral=True)
+    c = cfg(interaction.user.id)
+    want = label.strip().lower()
+
+    targets = [t for t in c["tokens"] if (t.get("label") or "sub").lower() == want]
+    if not targets:
+        targets = [t for t in c["tokens"] if want and want in (t.get("label") or "").lower()]
+    if not targets:
+        await safe_reply(
+            interaction,
+            f"# ❌ **「{label}」に一致するトークンがありません。**\n"
+            f"-# `/mytokens` で名前を確認してください。",
+        )
+        return
+
+    pool = get_pool(interaction.user.id)
+    names = []
+    for t in targets:
+        c["tokens"].remove(t)
+        await drop_sender(pool, t["token"])
+        names.append(t.get("label") or "sub")
+    save_cfg()
+    await safe_reply(
+        interaction,
+        f"# ✅ **解除: {', '.join(names)}**\n🛰 残り {len(c['tokens'])}本",
+    )
+
+# ==============================
+# /cleartokens
+# ==============================
+@tree.command(name="cleartokens", description="サブBotトークンを全解除します（メインは残ります）")
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+async def cmd_cleartokens(interaction: discord.Interaction):
+    await interaction.response.defer(ephemeral=True)
+    c = cfg(interaction.user.id)
+    if not c["tokens"]:
+        await safe_reply(interaction, "# ℹ️ **解除するトークンがありません。**")
+        return
+
+    pool = get_pool(interaction.user.id)
+    n = len(c["tokens"])
+    for t in list(c["tokens"]):
+        await drop_sender(pool, t["token"])
+    c["tokens"].clear()
+    save_cfg()
+    await safe_reply(
+        interaction,
+        f"# ✅ **{n}本のサブBotトークンを解除しました。**\n🛰 稼働レーン: メインのみ",
     )
 
 # ==============================
@@ -2163,7 +2226,8 @@ async def cmd_mytokens(interaction: discord.Interaction):
              for i, t in enumerate(c["tokens"], 1)]
     await interaction.response.send_message(
         "# 🛰 登録レーン\n" + "\n".join(lines)
-        + f"\n\n合計 {len(c['tokens']) + 1}レーン（メイン込み）",
+        + f"\n\n合計 {len(c['tokens']) + 1}レーン（メイン込み）"
+        + "\n-# 解除: `/deltoken` / `/deltokenbylabel` / `/cleartokens`",
         ephemeral=True,
     )
 
@@ -2330,6 +2394,8 @@ async def cmd_permcheck(interaction: discord.Interaction):
     lines.append(f"send_message: params方式={_accepts(bot.http.send_message, 'params')} / "
                  f"content方式={_accepts(bot.http.send_message, 'content')}")
     lines.append(f"discord.py: {discord.__version__}")
+    lines.append(f"プール: {len(get_pool(interaction.user.id).senders)}レーン / "
+                 f"ready={sum(1 for s in get_pool(interaction.user.id).senders if s.ready)}")
     user_ok = judge_mention_for(ch, user, getattr(interaction, "permissions", None))
     bot_ok = judge_mention_for(ch, me, getattr(interaction, "app_permissions", None))
     lines.append(f"最終: user_ok={user_ok} / bot_ok={bot_ok} / 判定={decide_mention(user_ok, bot_ok)}")
