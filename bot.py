@@ -13,6 +13,7 @@ print("✅ ✅ ✅ プログラム開始！一番最初の行まで到達！")
 #  - /fixpool で鯖に居ない・無効なレーンを実体ごと削除
 #  - 速度重視: webhookを3本ローテで使い、followupの余計なバケットを撤去
 #  - webhook作成はチャンネル単位で直列化し、送信前に必ず温める（初弾を待たせない）
+#  - /bomb で interaction を貯めて一斉発射（/spam とは別枠・followup枠はinteraction単位）
 # ============================================================
 
 import io
@@ -135,7 +136,7 @@ USER_BUCKET_PER = 5.0
 WEBHOOK_BURST = 5.0
 WEBHOOK_PER = 2.0
 WEBHOOKS_PER_CHANNEL = 3
-# インタラクションのfollowup（返信）はアプリ単位 5通/5秒。ここが最後の砦なので詰める
+# インタラクションのfollowup（返信）は interaction 単位で 5通/5秒
 FOLLOWUP_BURST = 5.0
 FOLLOWUP_PER = 5.0
 # コマンドの返答は控えめに
@@ -144,6 +145,10 @@ REPLY_PER = 5.0
 
 # 死んだレーンを再試行するまでの猶予（秒）
 LANE_DEAD_TTL = 300
+
+# 🧺 貯蓄（interaction token は15分有効なので少し短く取る）
+STOCK_TTL = 13 * 60
+STOCK_MAX = 60
 
 SEED_TTL = 14 * 60
 
@@ -369,6 +374,29 @@ ACTIVE: dict[int, int] = {}
 
 def active_of(user_id: int) -> int:
     return ACTIVE.get(user_id, 0)
+
+# ==============================
+# 🧺 貯蓄（/bomb 用・interaction を溜めて後で一斉発射）
+# ==============================
+STOCK: dict[tuple[int, int], list[tuple[float, discord.Interaction]]] = {}
+
+def stock_key(user_id: int, channel_id: int) -> tuple[int, int]:
+    return (user_id, channel_id)
+
+def stock_live(key: tuple[int, int]) -> list[tuple[float, discord.Interaction]]:
+    now = time.monotonic()
+    items = [(t, it) for (t, it) in STOCK.get(key, []) if now - t < STOCK_TTL]
+    if items:
+        STOCK[key] = items
+    else:
+        STOCK.pop(key, None)
+    return items
+
+def stock_put(key: tuple[int, int], interaction: discord.Interaction) -> int:
+    items = stock_live(key)
+    items.append((time.monotonic(), interaction))
+    STOCK[key] = items
+    return len(items)
 
 # ==============================
 # ✅ 送信バケット
@@ -1155,29 +1183,25 @@ async def deliver(content, mention, channel, followup, state, roles, embeds=None
     file = take_file(state)
     pool = state.get("pool")
 
-    # 1) 直送レーン（死んでるレーンは最初から見ない）
+    # 1) 直送レーン（生死は pool.send の中で判定する。ここでは素直に投げる）
     if state.get("native") and ch_id is not None and pool is not None:
-        if pool.candidates(ch_id):
-            try:
-                await pool.send(ch_id, content, file, am, embeds)
-                return True
-            except discord.Forbidden:
-                state["native"] = False
-                note(state, "no-native", "[送信] ⚠️ 全レーンで直送不可 → webhook/followup")
-            except RuntimeError:
-                state["native"] = False
-                note(state, "no-lane", "[送信] ⚠️ 使えるレーンなし → webhook/followup")
-            except (AttributeError, TypeError) as e:
-                state["native"] = False
-                note(state, "bad-native", f"[送信] ⚠️ 直送API不一致 → webhook/followup: {type(e).__name__}: {e}")
-            except discord.HTTPException as e:
-                note(state, f"http:{getattr(e, 'status', '?')}",
-                     f"[送信] ⚠️ HTTP {getattr(e, 'status', '?')}")
-            except Exception as e:
-                note(state, f"ex:{type(e).__name__}", f"[送信] ⚠️ {type(e).__name__}: {e}")
-        else:
+        try:
+            await pool.send(ch_id, content, file, am, embeds)
+            return True
+        except discord.Forbidden:
+            state["native"] = False
+            note(state, "no-native", "[送信] ⚠️ 全レーンで直送不可 → webhook/followup")
+        except RuntimeError:
             state["native"] = False
             note(state, "no-lane", "[送信] ⚠️ 使えるレーンなし → webhook/followup")
+        except (AttributeError, TypeError) as e:
+            state["native"] = False
+            note(state, "bad-native", f"[送信] ⚠️ 直送API不一致 → webhook/followup: {type(e).__name__}: {e}")
+        except discord.HTTPException as e:
+            note(state, f"http:{getattr(e, 'status', '?')}",
+                 f"[送信] ⚠️ HTTP {getattr(e, 'status', '?')}")
+        except Exception as e:
+            note(state, f"ex:{type(e).__name__}", f"[送信] ⚠️ {type(e).__name__}: {e}")
 
     # 2) webhook（レーンより速く、followupの枠を食わない）
     if state.get("webhook") and ch_id is not None:
@@ -1200,10 +1224,11 @@ async def deliver(content, mention, channel, followup, state, roles, embeds=None
             except Exception as e:
                 note(state, f"wh:{type(e).__name__}", f"[送信] ⚠️ wh {type(e).__name__}: {e}")
 
-    # 3) followup（最後の砦。アプリ共通枠のみで絞る）
+    # 3) followup（最後の砦。interaction単位の枠で回す＝貯めた分は並列に撃てる）
     if followup is not None and state.get("allow_followup", True):
         try:
-            await bucket_for(("fuapp",), FOLLOWUP_BURST, FOLLOWUP_PER).acquire()
+            fkey = getattr(followup, "token", None) or "app"
+            await bucket_for(("fu", fkey), FOLLOWUP_BURST, FOLLOWUP_PER).acquire()
             kw = {"content": content, "embeds": embeds or [], "allowed_mentions": am}
             # file=None をそのまま渡すと handle_message_parameters が落ちるので条件付き
             if file is not None:
@@ -1253,13 +1278,40 @@ async def run_spam(channel, followup, guild, count, mention, state, roles):
         fail += 1
         note(state, "task-fail", "[送信] ❌ 全候補失敗のメッセージあり")
 
-    # 1通目だけ直列で撃って直送レーンの生死を確定 → 2通目以降は経路確定後に並列
-    if count > 0:
-        await one(0)
-    rest = [one(i) for i in range(1, count)]
-    if rest:
-        await asyncio.gather(*rest)
+    await asyncio.gather(*(one(i) for i in range(count)))
     print(f"[送信完了] 成功={ok} 失敗={fail}")
+    return ok, fail
+
+# ==============================
+# ✅ 貯めた分の一斉発射（/bomb 用）
+# ==============================
+async def fire_stock(items, channel, guild, mention, state, roles) -> tuple[int, int]:
+    body = build_body(guild, mention, roles)
+    embeds = build_embeds(guild) if state.get("power") == "heavy" else None
+
+    ok = 0
+    fail = 0
+
+    async def shot(it: discord.Interaction):
+        nonlocal ok, fail
+        for attempt in range(RETRY_MAX):
+            try:
+                if await deliver(body, mention, channel, it.followup, state, roles, embeds):
+                    ok += 1
+                    return
+            except discord.HTTPException as e:
+                if getattr(e, "status", 0) == 429:
+                    ra = getattr(e, "retry_after", None) or 0.5
+                    await asyncio.sleep(float(ra) + 0.05)
+                    continue
+                print(f"[爆撃] HTTP {getattr(e, 'status', '?')}: {e}")
+            except Exception as e:
+                print(f"[爆撃] {type(e).__name__}: {e}")
+            await asyncio.sleep(0.15 * (attempt + 1))
+        fail += 1
+
+    await asyncio.gather(*(shot(it) for it in items))
+    print(f"[爆撃完了] 成功={ok} 失敗={fail}")
     return ok, fail
 
 # ==============================
@@ -1557,8 +1609,8 @@ class SpamView(ui.View):
 
         pool = get_pool(self.owner_id)
         cid = getattr(channel, "id", None)
+        native = bool(me) and channel is not None and caps["send"]
         use_webhook = bool(me) and channel is not None and caps["send"]
-        native = use_webhook and bool(pool.candidates(cid))
         state = new_state(native, caps["attach"], power,
                           allow_followup=True, webhook=use_webhook, interval=c["interval"])
         state["pool"] = pool
@@ -1583,9 +1635,6 @@ class SpamView(ui.View):
                 pass
 
         lanes = len(pool.candidates(cid))
-        if not lanes:
-            state["native"] = False
-        # webhookがあるなら5通で頭打ちにしない
         if not native and not use_webhook:
             count = min(count, TOKEN_CAPACITY)
 
@@ -1597,6 +1646,106 @@ class SpamView(ui.View):
         except Exception as e:
             print(f"[ボタン] 送信例外: {type(e).__name__}: {e}")
             traceback.print_exc()
+
+# ==============================
+# View（/bomb・貯蓄爆撃）
+# ==============================
+class BombView(ui.View):
+    def __init__(self, mention: bool, owner_id: int):
+        super().__init__(timeout=None)
+        self.mention = mention
+        self.owner_id = owner_id
+
+    async def _guard(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message(
+                "## ❌ **このパネルは実行者専用です。**", ephemeral=True
+            )
+            return False
+        return True
+
+    @ui.button(label="貯める", style=discord.ButtonStyle.secondary, emoji="🧺")
+    async def stock_handler(self, interaction: discord.Interaction, btn: ui.Button):
+        if not await self._guard(interaction):
+            return
+        # 後で発射するので非ephemeralでdefer（フォローアップが公開になる）
+        try:
+            await interaction.response.defer(ephemeral=False)
+        except Exception as e:
+            print(f"[貯蓄] defer失敗: {type(e).__name__}: {e}")
+            return
+
+        key = stock_key(interaction.user.id, interaction.channel_id or 0)
+        if len(stock_live(key)) >= STOCK_MAX:
+            await safe_reply(interaction, f"## ⚠️ **上限 {STOCK_MAX}発です。**\n-# 🚀 で撃ってください。")
+            return
+
+        n = stock_put(key, interaction)
+        print(f"[貯蓄] {n}発")
+        await safe_reply(
+            interaction,
+            f"🧺 **{n}発 貯めました**\n-# 残り {int(STOCK_TTL / 60)} 分有効。🚀 でまとめて撃てます。",
+        )
+
+    @ui.button(label="爆撃", style=discord.ButtonStyle.danger, emoji="🚀")
+    async def bomb_handler(self, interaction: discord.Interaction, btn: ui.Button):
+        if not await self._guard(interaction):
+            return
+        try:
+            await interaction.response.defer(ephemeral=True)
+        except Exception as e:
+            print(f"[爆撃] defer失敗: {type(e).__name__}: {e}")
+            return
+
+        key = stock_key(interaction.user.id, interaction.channel_id or 0)
+        items = [it for _, it in stock_live(key)]
+        if not items:
+            await safe_reply(interaction, "## ℹ️ **貯めてません。**\n🧺 を押して貯めてください。")
+            return
+        STOCK.pop(key, None)
+
+        c = cfg(self.owner_id)
+        power = c["power"]
+        roles = c["roles"]
+        guild = interaction.guild
+        channel = await _resolve_mention_channel(interaction) if guild else interaction.channel
+        me = await get_bot_member(guild) if guild else None
+        caps = channel_caps(channel, me, interaction.user) if guild else {"send": True, "attach": True}
+
+        pool = get_pool(self.owner_id)
+        native = bool(me) and channel is not None and caps["send"]
+        use_webhook = bool(me) and channel is not None and caps["send"]
+        state = new_state(native, caps["attach"], power,
+                          allow_followup=True, webhook=use_webhook)
+        state["pool"] = pool
+
+        if use_webhook:
+            try:
+                await warm_webhooks(channel)
+            except Exception:
+                pass
+
+        print(f"[爆撃] {len(items)}発 火力={power}")
+        try:
+            ok, fail = await fire_stock(items, channel, guild, self.mention, state, roles)
+        except Exception as e:
+            print(f"[爆撃] 例外: {type(e).__name__}: {e}")
+            traceback.print_exc()
+            ok, fail = 0, len(items)
+        await safe_reply(interaction, f"# 🚀 **{len(items)}発 撃ちました**\n✅ {ok} / ❌ {fail}")
+
+    @ui.button(label="破棄", style=discord.ButtonStyle.secondary, emoji="🗑")
+    async def clear_handler(self, interaction: discord.Interaction, btn: ui.Button):
+        if not await self._guard(interaction):
+            return
+        try:
+            await interaction.response.defer(ephemeral=True)
+        except Exception:
+            return
+        key = stock_key(interaction.user.id, interaction.channel_id or 0)
+        n = len(stock_live(key))
+        STOCK.pop(key, None)
+        await safe_reply(interaction, f"🗑 **{n}発 破棄しました**")
 
 class SpamAllView(ui.View):
     def __init__(self, mention: bool, reason: str, count: int, owner_id: int,
@@ -1810,6 +1959,30 @@ async def cmd_spam(interaction: discord.Interaction, everyone: Optional[str] = N
         f"🔢 回数: {c['count']}\n🔥 火力: {c['power']}\n🚚 経路: {route}{warn}",
         view=SpamView(mention=mention, reason=reason, count=c["count"],
                       owner_id=interaction.user.id),
+        ephemeral=True,
+    )
+
+# ==============================
+# /bomb（貯めてから一斉発射・/spamとは別枠）
+# ==============================
+@tree.command(name="bomb", description="🧺で貯めて🚀で一斉発射します（/spam とは別枠）")
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+@app_commands.describe(everyone="@everyone の扱い（未指定＝自分の設定）")
+@app_commands.choices(everyone=MENTION_CHOICES)
+async def cmd_bomb(interaction: discord.Interaction, everyone: Optional[str] = None):
+    c = cfg(interaction.user.id)
+    mode = everyone or c["mention"]
+    mention, reason = await resolve_mention(interaction, mode)
+
+    cid = getattr(interaction.channel, "id", None)
+    stock = len(stock_live(stock_key(interaction.user.id, cid or 0)))
+    await interaction.response.send_message(
+        f"💣 **貯蓄爆撃パネル**\n📋 @everyone: {reason}\n"
+        f"🔥 火力: {c['power']}\n🧺 貯蓄: {stock}発\n"
+        f"-# 🧺 を押すたびに1発貯まります（最大{STOCK_MAX}発・{int(STOCK_TTL / 60)}分有効）\n"
+        f"-# 🚀 で一斉発射 / 🗑 で破棄",
+        view=BombView(mention=mention, owner_id=interaction.user.id),
         ephemeral=True,
     )
 
@@ -2624,6 +2797,7 @@ async def cmd_permcheck(interaction: discord.Interaction):
     lines.append(f"実行中: {active_of(interaction.user.id)}")
     lines.append(f"webhook使用可否: {'可' if getattr(guild, 'me', None) else '不可（外部モード）'}")
     lines.append(f"webhook保持: {len(_wh_pool.get(cid) or [])}本")
+    lines.append(f"貯蓄: {len(stock_live(stock_key(interaction.user.id, cid or 0)))}発")
     lines.append(f"send_message: params方式={_accepts(bot.http.send_message, 'params')} / "
                  f"content方式={_accepts(bot.http.send_message, 'content')}")
     lines.append(f"discord.py: {discord.__version__}")
