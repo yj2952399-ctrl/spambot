@@ -11,7 +11,9 @@ print("✅ ✅ ✅ プログラム開始！一番最初の行まで到達！")
 #  - サブBotトークンは 番号 / 名前 / 一括 で解除できる
 #  - 死んだレーンは (レーン×チャンネル) 単位でTTL付き回避。全滅時は webhook→followup へ退避
 #  - /fixpool で鯖に居ない・無効なレーンを実体ごと削除
-#  - 速度重視: 確認動作なしで最初から全弾並列。webhookは必要時に遅延生成
+#  - 速度重視: 偵察なしで最初から全弾並列。落ちた弾だけがその場で webhook/followup へ降りる
+#  - webhookは必要数ロック内で並列生成（5回分の生成往復をしない）
+#  - 直送不可のchは記憶して次回以降スキップ（403の無駄打ちをしない）
 #  - /bomb: 外部モード専用の弾倉。🧺1回で5発、ch横断で共有、🚀で全ch一斉
 #  - コマンドは必ず先にdefer（3秒超えの10062 Unknown interaction を防ぐ）
 # ============================================================
@@ -145,6 +147,8 @@ REPLY_PER = 5.0
 
 # 死んだレーンを再試行するまでの猶予（秒）
 LANE_DEAD_TTL = 300
+# 直送不可だったチャンネルを記憶する時間（秒）
+NATIVE_BLOCK_TTL = 300
 
 # 🧺 弾倉（interaction token は15分有効なので少し短く取る）
 STOCK_TTL = 13 * 60
@@ -399,6 +403,42 @@ def stock_put(user_id: int, interaction: discord.Interaction, shots: int) -> int
         items.append((now, interaction))
     STOCK[user_id] = items
     return len(items)
+
+# ==============================
+# ✅ 直送不可チャンネルの記憶（403の無駄打ち防止）
+# ==============================
+_native_block: dict[int, float] = {}
+
+def native_blocked(channel_id: Optional[int]) -> bool:
+    if channel_id is None:
+        return False
+    now = time.monotonic()
+    for cid, until in list(_native_block.items()):
+        if until <= now:
+            _native_block.pop(cid, None)
+    return _native_block.get(channel_id, 0.0) > now
+
+def block_native(channel_id: Optional[int]):
+    if channel_id is None:
+        return
+    _native_block[channel_id] = time.monotonic() + NATIVE_BLOCK_TTL
+
+def clear_native_block(channel_id: Optional[int] = None):
+    if channel_id is None:
+        _native_block.clear()
+    else:
+        _native_block.pop(channel_id, None)
+
+# ==============================
+# ✅ 投げっぱなしタスク（参照保持）
+# ==============================
+_bg_tasks: set[asyncio.Task] = set()
+
+def spawn(coro) -> asyncio.Task:
+    t = asyncio.create_task(coro)
+    _bg_tasks.add(t)
+    t.add_done_callback(_bg_tasks.discard)
+    return t
 
 # ==============================
 # ✅ 送信バケット
@@ -735,6 +775,9 @@ class TokenPool:
             self.senders.append(s)
         return s
 
+    def is_dead(self, label: str, channel_id) -> bool:
+        return self._dead.get((label, channel_id), 0.0) > time.monotonic()
+
     def candidates(self, channel_id) -> list[Sender]:
         now = time.monotonic()
         return [s for s in self.senders
@@ -771,7 +814,12 @@ class TokenPool:
 
         last: Optional[Exception] = None
         for s in ordered:
+            # 順番待ちの間に他の弾が同じレーンを潰していることがあるので再確認する
+            if self.is_dead(s.label, channel_id):
+                continue
             await bucket_for((s.label, channel_id)).acquire()
+            if self.is_dead(s.label, channel_id):
+                continue
             try:
                 await http_send(s.http, channel_id, content, file, allowed, embeds)
                 return s
@@ -780,16 +828,18 @@ class TokenPool:
                 raise
             except discord.HTTPException as e:
                 status = getattr(e, "status", 0)
+                code = getattr(e, "code", 0)
                 last = e
                 if status == 429:
                     await asyncio.sleep(float(getattr(e, "retry_after", None) or 0.5) + 0.05)
                     continue
-                if status == 401:
+                if status == 401 or code in (50001, 50007):
+                    # トークン失効 / 鯖に居ない → どのchでも無駄なのでレーンごと落とす
                     s.ok = False
-                    print(f"[pool] {s.label} 失効 → 全chから除外")
+                    print(f"[pool] {s.label} 失効/未参加 (HTTP {status or '?'}/{code or '?'}) → 全chから除外")
                 else:
                     self.mark_dead(s.label, channel_id)
-                    print(f"[pool] {s.label} 送信不可 (HTTP {status or '?'}) → {LANE_DEAD_TTL}秒回避")
+                    print(f"[pool] {s.label} 送信不可 (HTTP {status or '?'}/{code or '?'}) → {LANE_DEAD_TTL}秒回避")
         raise last or RuntimeError("sender exhausted")
 
 POOLS: dict[int, TokenPool] = {}
@@ -838,8 +888,9 @@ async def drop_sender(pool: TokenPool, token: str) -> bool:
 # ==============================
 # ウェブフック（Botが鯖にいる時だけ使う）
 #  - 1chに複数本持ってローテさせる（1本あたり 5通/2秒）
-#  - 作成はチャンネル単位で直列化（同時作成でレートを食い潰さない）
-#  - 事前温めはしない（初弾の前に待ちが入るため）
+#  - 作成はチャンネル単位で直列化し、必要数は並列で作る
+#    （落ちた弾が同時に来ても、生成往復は1回分で済む）
+#  - 事前温めは「直送不可が既に分かっている時」だけ行う
 # ==============================
 _wh_pool: dict[int, list[discord.Webhook]] = {}
 _wh_rr: dict[int, int] = {}
@@ -848,7 +899,7 @@ _wh_dead: set[int] = set()
 _wh_unsupported = False
 
 async def _ensure_webhooks(cid: int, channel) -> list:
-    """1chぶんのwebhookを必要数そろえる。作成はチャンネル単位で直列化する。"""
+    """1chぶんのwebhookを必要数そろえる。作成はチャンネル単位で直列化・中身は並列。"""
     lst = _wh_pool.setdefault(cid, [])
     if len(lst) >= WEBHOOKS_PER_CHANNEL:
         return lst
@@ -856,17 +907,37 @@ async def _ensure_webhooks(cid: int, channel) -> list:
     if lock is None:
         lock = _wh_locks[cid] = asyncio.Lock()
     async with lock:
-        while len(lst) < WEBHOOKS_PER_CHANNEL:
-            try:
-                wh = await channel.create_webhook(name="raid")
-            except discord.Forbidden:
+        need = WEBHOOKS_PER_CHANNEL - len(lst)
+        if need <= 0:
+            return lst
+        results = await asyncio.gather(
+            *(channel.create_webhook(name="raid") for _ in range(need)),
+            return_exceptions=True,
+        )
+        for r in results:
+            if isinstance(r, discord.Webhook):
+                lst.append(r)
+            elif isinstance(r, discord.Forbidden):
                 _wh_dead.add(cid)
                 break
-            except Exception as e:
-                print(f"[wh] 作成失敗: {type(e).__name__}: {e}")
-                break
-            lst.append(wh)
+            elif isinstance(r, BaseException):
+                print(f"[wh] 作成失敗: {type(r).__name__}: {r}")
     return lst
+
+async def prewarm_webhooks(channel) -> bool:
+    """直送を使わないと決まっている時に、発射前にまとめて温める。"""
+    cid = getattr(channel, "id", None)
+    if cid is None or cid in _wh_dead or _wh_unsupported:
+        return False
+    guild = getattr(channel, "guild", None)
+    if guild is None or getattr(guild, "me", None) is None:
+        return False
+    try:
+        lst = await _ensure_webhooks(cid, channel)
+    except Exception as e:
+        print(f"[wh] 温め失敗: {type(e).__name__}: {e}")
+        return False
+    return bool(lst)
 
 async def get_webhook(channel):
     cid = getattr(channel, "id", None)
@@ -963,22 +1034,22 @@ def _is_adminish(guild, subject) -> bool:
 
 def channel_caps(channel, me, user=None) -> dict:
     """send/attach/embed の可否。embed を見るのは heavy の403対策。"""
-    caps = {"send": False, "attach": False, "embed": False}
+    caps = {"send": False, "attach": False, "embed": False, "known": me is not None}
     subject = me
     if subject is None and isinstance(user, discord.Member):
         subject = user
     if subject is None or channel is None:
-        return {"send": True, "attach": True, "embed": True}
+        return {"send": True, "attach": True, "embed": True, "known": False}
     guild = getattr(channel, "guild", None)
     if _is_adminish(guild, subject):
-        return {"send": True, "attach": True, "embed": True}
+        return {"send": True, "attach": True, "embed": True, "known": me is not None}
     try:
         p = channel.permissions_for(subject)
         caps["send"] = bool(p.send_messages)
         caps["attach"] = bool(p.attach_files)
         caps["embed"] = bool(p.embed_links)
     except Exception:
-        return {"send": True, "attach": True, "embed": True}
+        return {"send": True, "attach": True, "embed": True, "known": me is not None}
     return caps
 
 def native_ok(caps: dict, power: str) -> bool:
@@ -1186,10 +1257,28 @@ def build_embeds(guild) -> list[discord.Embed]:
         out.append(em)
     return out
 
+ROUTE_ORDER = ["native", "webhook", "followup"]
+
+def _demote(state: dict, target: str):
+    """経路を後退させる（前進はしない）。"""
+    cur = state.get("route", "followup")
+    try:
+        if ROUTE_ORDER.index(target) > ROUTE_ORDER.index(cur):
+            state["route"] = target
+    except ValueError:
+        state["route"] = target
+
 def new_state(native: bool, attach: bool, power: str, allow_followup: bool = True,
               webhook: bool = False, interval: float = 0.0) -> dict:
+    if native:
+        route = "native"
+    elif webhook:
+        route = "webhook"
+    else:
+        route = "followup"
     return {
         "native": native,
+        "route": route,
         "attach": attach and power != "lite",
         "attach_used": False,
         "allow_followup": allow_followup,
@@ -1199,47 +1288,76 @@ def new_state(native: bool, attach: bool, power: str, allow_followup: bool = Tru
         "said": set(),
     }
 
-def take_file(state):
-    if GIF_BYTES is None or not state.get("attach", False) or state.get("attach_used"):
+def take_file(state, force: bool = False):
+    if GIF_BYTES is None or not state.get("attach", False):
+        return None
+    if state.get("attach_used") and not force:
         return None
     state["attach_used"] = True
     return discord.File(io.BytesIO(GIF_BYTES), filename="toykami.gif")
 
 # ==============================
-# ✅ 1通配信（直送 → webhook → followup）
+# ✅ 1通配信（経路は state["route"] に従う / 直送 → webhook → followup と後退する）
 # ==============================
 async def deliver(content, mention, channel, followup, state, roles, embeds=None) -> bool:
     am = discord.AllowedMentions(everyone=mention, roles=bool(roles), users=False)
     ch_id = getattr(channel, "id", None)
-    file = take_file(state)
     pool = state.get("pool")
+    route = state.get("route", "followup")
 
-    # 1) 直送レーン（生死は pool.send の中で判定する。ここでは素直に投げる）
-    if state.get("native") and ch_id is not None and pool is not None:
-        try:
-            await pool.send(ch_id, content, file, am, embeds)
-            return True
-        except discord.Forbidden:
-            state["native"] = False
-            note(state, "no-native", "[送信] ⚠️ 全レーンで直送不可 → webhook/followup")
-        except RuntimeError:
-            state["native"] = False
-            note(state, "no-lane", "[送信] ⚠️ 使えるレーンなし → webhook/followup")
-        except (AttributeError, TypeError) as e:
-            state["native"] = False
-            note(state, "bad-native", f"[送信] ⚠️ 直送API不一致 → webhook/followup: {type(e).__name__}: {e}")
-        except discord.HTTPException as e:
-            note(state, f"http:{getattr(e, 'status', '?')}",
-                 f"[送信] ⚠️ HTTP {getattr(e, 'status', '?')}")
-        except Exception as e:
-            note(state, f"ex:{type(e).__name__}", f"[送信] ⚠️ {type(e).__name__}: {e}")
+    # 1) 直送レーン
+    if route == "native":
+        if ch_id is None or pool is None:
+            _demote(state, "webhook")
+        else:
+            file = take_file(state)
+            try:
+                await pool.send(ch_id, content, file, am, embeds)
+                return True
+            except discord.Forbidden as e:
+                state["native"] = False
+                block_native(ch_id)
+                _demote(state, "webhook")
+                note(state, "no-native",
+                     f"[送信] ⚠️ 直送403 (code={getattr(e, 'code', '?')}) → webhook/followup")
+                # 他の弾のために、裏でwebhookを温めておく（待たない）
+                if state.get("webhook") and channel is not None:
+                    spawn(prewarm_webhooks(channel))
+            except RuntimeError:
+                state["native"] = False
+                _demote(state, "webhook")
+                note(state, "no-lane", "[送信] ⚠️ 使えるレーンなし → webhook/followup")
+            except (AttributeError, TypeError) as e:
+                state["native"] = False
+                _demote(state, "followup")
+                note(state, "bad-native",
+                     f"[送信] ⚠️ 直送API不一致 → followup: {type(e).__name__}: {e}")
+            except discord.HTTPException as e:
+                st = getattr(e, "status", 0)
+                if st == 403:
+                    state["native"] = False
+                    block_native(ch_id)
+                    _demote(state, "webhook")
+                    note(state, "no-native", "[送信] ⚠️ 直送403 → webhook/followup")
+                    if state.get("webhook") and channel is not None:
+                        spawn(prewarm_webhooks(channel))
+                else:
+                    note(state, f"http:{st or '?'}", f"[送信] ⚠️ HTTP {st or '?'}")
+                    return False
+            except Exception as e:
+                note(state, f"ex:{type(e).__name__}", f"[送信] ⚠️ {type(e).__name__}: {e}")
+                return False
+        route = state.get("route", "followup")
 
     # 2) webhook（レーンより速く、followupの枠を食わない）
-    if state.get("webhook") and ch_id is not None:
+    if route == "webhook" and state.get("webhook") and ch_id is not None:
         wh = await get_webhook(channel)
-        if wh is not None:
+        if wh is None:
+            _demote(state, "followup")
+        else:
             try:
                 await bucket_for(("wh", wh.id), WEBHOOK_BURST, WEBHOOK_PER).acquire()
+                file = take_file(state, force=True)
                 kw = {"content": content, "embeds": embeds or [],
                       "allowed_mentions": am, "username": "TOISHIN", "wait": False}
                 if file is not None:
@@ -1253,15 +1371,18 @@ async def deliver(content, mention, channel, followup, state, roles, embeds=None
                     pass
                 note(state, "wh-404", "[送信] ⚠️ webhook消失 → 作り直し")
             except Exception as e:
+                _demote(state, "followup")
                 note(state, f"wh:{type(e).__name__}", f"[送信] ⚠️ wh {type(e).__name__}: {e}")
+        route = state.get("route", "followup")
 
     # 3) followup（最後の砦。interaction単位の枠で回す＝貯めた分は並列に撃てる）
-    if followup is not None and state.get("allow_followup", True):
+    if route == "followup" and followup is not None and state.get("allow_followup", True):
         try:
             fkey = getattr(followup, "token", None) or "app"
             await bucket_for(("fu", fkey), FOLLOWUP_BURST, FOLLOWUP_PER).acquire()
             kw = {"content": content, "embeds": embeds or [], "allowed_mentions": am}
             # file=None をそのまま渡すと handle_message_parameters が落ちるので条件付き
+            file = take_file(state, force=True)
             if file is not None:
                 kw["file"] = file
             await followup.send(**kw)
@@ -1278,7 +1399,7 @@ async def deliver(content, mention, channel, followup, state, roles, embeds=None
     return False
 
 # ==============================
-# ✅ バースト送信（/spam・全弾を最初から並列）
+# ✅ バースト送信（/spam・偵察なし・最初から全弾並列）
 # ==============================
 async def run_spam(channel, followup, guild, count, mention, state, roles):
     body = build_body(guild, mention, roles)
@@ -1309,8 +1430,9 @@ async def run_spam(channel, followup, guild, count, mention, state, roles):
         fail += 1
         note(state, "task-fail", "[送信] ❌ 全候補失敗のメッセージあり")
 
+    # 全弾を同時に撃つ。落ちた弾はその場で webhook/followup に降りるだけ。
     await asyncio.gather(*(one(i) for i in range(count)))
-    print(f"[送信完了] 成功={ok} 失敗={fail}")
+    print(f"[送信完了] 成功={ok} 失敗={fail} 経路={state.get('route')}")
     return ok, fail
 
 # ==============================
@@ -1473,7 +1595,8 @@ async def run_spam_seed(seeds: list[dict], channel, guild, count, mention, state
     am = discord.AllowedMentions(everyone=mention, roles=bool(roles), users=False)
     interval = state.get("interval", 0.0)
     ch_id = getattr(channel, "id", None)
-    can_fb = channel is not None and pool is not None and bool(pool.candidates(ch_id))
+    can_fb = (channel is not None and pool is not None
+              and not native_blocked(ch_id) and bool(pool.candidates(ch_id)))
 
     lock = asyncio.Lock()
     ok = 0
@@ -1645,12 +1768,14 @@ class SpamView(ui.View):
         roles = c["roles"]
 
         me = await get_bot_member(guild) if guild else None
-        caps = channel_caps(channel, me, interaction.user) if guild else {"send": True, "attach": True, "embed": True}
+        caps = channel_caps(channel, me, interaction.user) if guild else {"send": True, "attach": True, "embed": True, "known": False}
 
         pool = get_pool(self.owner_id)
         cid = getattr(channel, "id", None)
         use_webhook = bool(me) and channel is not None
-        native = use_webhook and native_ok(caps, power)
+        # 直送不可が分かっているchでは最初から webhook/followup へ
+        native = (use_webhook and me is not None
+                  and native_ok(caps, power) and not native_blocked(cid))
         state = new_state(native, caps["attach"], power,
                           allow_followup=True, webhook=use_webhook, interval=c["interval"])
         state["pool"] = pool
@@ -1667,6 +1792,10 @@ class SpamView(ui.View):
                 traceback.print_exc()
             return
 
+        # 直送を使わないなら、撃つ前にwebhookを温めておく（偵察はしない）
+        if not native and use_webhook:
+            await prewarm_webhooks(channel)
+
         lanes = len(pool.candidates(cid)) if native else 0
         if not native and not use_webhook:
             count = min(count, TOKEN_CAPACITY)
@@ -1677,7 +1806,8 @@ class SpamView(ui.View):
             route = "webhook"
         else:
             route = f"followup(最大{TOKEN_CAPACITY}通)"
-        print(f"[開始] 回数={count} 経路={route} 火力={power}")
+        print(f"[開始] 回数={count} 経路={route} 火力={power} "
+              f"直送不可記憶={native_blocked(cid)}")
         try:
             await run_spam(channel, interaction.followup, guild, count,
                            self.mention, state, roles)
@@ -1880,8 +2010,10 @@ class SpamAllView(ui.View):
                 ch = guild.get_channel(cid) if guild else None
             except Exception:
                 ch = None
-            caps = channel_caps(ch, me, user) if ch is not None else {"send": True, "attach": True, "embed": True}
-            state = new_state(native_ok(caps, power), caps["attach"], power,
+            caps = channel_caps(ch, me, user) if ch is not None else {"send": True, "attach": True, "embed": True, "known": False}
+            native = (me is not None and native_ok(caps, power)
+                      and not native_blocked(cid))
+            state = new_state(native, caps["attach"], power,
                               allow_followup=False, webhook=True, interval=c["interval"])
             state["pool"] = pool
             ok_sum = fail_sum = 0
@@ -1979,10 +2111,12 @@ async def cmd_spam(interaction: discord.Interaction, everyone: Optional[str] = N
     users = len(alive_usersenders(interaction.user.id))
     if c["auto"] and users:
         route = f"🧑 自動 {users}アカウント"
-    elif lanes:
+    elif lanes and not native_blocked(cid):
         route = f"🛰 {lanes}レーン"
     elif me is not None:
         route = "🪝 webhook"
+        if native_blocked(cid):
+            warn += "\n-# 直送は先ほど403だったため webhook から始めます"
     else:
         route = f"↩️ followup（最大{TOKEN_CAPACITY}通）"
     await send_panel(
@@ -2625,6 +2759,7 @@ async def cmd_fixpool(interaction: discord.Interaction):
 
     save_cfg()
     await rebuild_pool(interaction.user.id)
+    clear_native_block()
 
     lines = ["# 🧹 レーン点検"]
     if removed:
@@ -2662,7 +2797,7 @@ async def cmd_mytokens(interaction: discord.Interaction):
             return "ログイン不可"
         if not s.ok:
             return "失効"
-        if (s.label, cid) in pool._dead and pool._dead[(s.label, cid)] > time.monotonic():
+        if pool.is_dead(s.label, cid):
             return "このchで回避中"
         return "OK"
 
@@ -2829,6 +2964,7 @@ async def cmd_permcheck(interaction: discord.Interaction):
         f"owner一致: {guild.owner_id == getattr(user, 'id', None)}",
         f"caps: send={caps['send']} attach={caps['attach']} embed={caps['embed']}",
         f"native可否(火力{c['power']}): {native_ok(caps, c['power'])}",
+        f"直送不可記憶: {native_blocked(cid)}",
         fmt("payload(user)", lambda: interaction.permissions.value),
         fmt("payload(app)", lambda: interaction.app_permissions.value),
         fmt("payload(user).mention_everyone", lambda: interaction.permissions.mention_everyone),
