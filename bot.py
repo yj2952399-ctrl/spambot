@@ -14,6 +14,7 @@ print("✅ ✅ ✅ プログラム開始！一番最初の行まで到達！")
 #  - 速度重視: webhookを3本ローテで使い、followupの余計なバケットを撤去
 #  - webhook作成はチャンネル単位で直列化し、送信前に必ず温める（初弾を待たせない）
 #  - /bomb: 外部モード専用の弾倉。🧺1回で5発、ch横断で共有、🚀で全ch一斉
+#  - コマンドは必ず先にdefer（3秒超えの10062 Unknown interaction を防ぐ）
 # ============================================================
 
 import io
@@ -150,7 +151,8 @@ LANE_DEAD_TTL = 300
 STOCK_TTL = 13 * 60
 SHOTS_PER_PRESS = 5
 STOCK_MAX = 300
-BOMB_CONCURRENCY = 100
+BOMB_CONCURRENCY = 600
+BOMB_RETRY_MAX = 12
 
 SEED_TTL = 14 * 60
 
@@ -394,10 +396,13 @@ def stock_live(user_id: int) -> list[tuple[float, discord.Interaction]]:
 def stock_put(user_id: int, interaction: discord.Interaction, shots: int) -> int:
     items = stock_live(user_id)
     now = time.monotonic()
-    for _ in range(shots):
+    for _ in range(shorts_guard(shots)):
         items.append((now, interaction))
     STOCK[user_id] = items
     return len(items)
+
+def shorts_guard(n: int) -> int:
+    return max(1, int(n))
 
 # ==============================
 # ✅ 送信バケット
@@ -472,6 +477,32 @@ async def safe_reply(interaction: discord.Interaction, text: str,
     except Exception as e:
         print(f"[reply] 最終フォールバック失敗: {type(e).__name__}: {e}")
         return False
+
+async def send_panel(interaction: discord.Interaction, text: str,
+                     view: Optional[ui.View] = None, tries: int = 5) -> bool:
+    """defer済み前提のパネル送信（viewが持てる・ephemeralを維持する）。"""
+    for i in range(tries):
+        try:
+            await bucket_for(("ireply",), REPLY_BURST, REPLY_PER).acquire()
+            if interaction.response.is_done():
+                await interaction.edit_original_response(content=text, view=view)
+            else:
+                await interaction.response.send_message(
+                    text, view=view, ephemeral=True
+                )
+            return True
+        except discord.HTTPException as e:
+            status = getattr(e, "status", 0)
+            if status == 429:
+                await asyncio.sleep(float(getattr(e, "retry_after", None) or 1.0) + 0.2)
+                continue
+            if status in (401, 403, 404):
+                break
+            await asyncio.sleep(0.3 * (i + 1))
+        except Exception as e:
+            print(f"[panel] {type(e).__name__}: {e}")
+            break
+    return False
 
 # ==============================
 # キープアライブ
@@ -928,6 +959,9 @@ async def get_bot_member(guild):
     if guild.me:
         return guild.me
     if bot.user:
+        m = guild.get_member(bot.user.id)
+        if m is not None:
+            return m
         try:
             return await guild.fetch_member(bot.user.id)
         except Exception:
@@ -944,22 +978,34 @@ def _is_adminish(guild, subject) -> bool:
     return bool(gp and gp.administrator)
 
 def channel_caps(channel, me, user=None) -> dict:
-    caps = {"send": False, "attach": False}
+    """send/attach/embed の可否。embed を見るのは heavy の403対策。"""
+    caps = {"send": False, "attach": False, "embed": False}
     subject = me
     if subject is None and isinstance(user, discord.Member):
         subject = user
     if subject is None or channel is None:
-        return {"send": True, "attach": True}
+        return {"send": True, "attach": True, "embed": True}
     guild = getattr(channel, "guild", None)
     if _is_adminish(guild, subject):
-        return {"send": True, "attach": True}
+        return {"send": True, "attach": True, "embed": True}
     try:
         p = channel.permissions_for(subject)
-        caps["send"] = p.send_messages
-        caps["attach"] = p.attach_files
+        caps["send"] = bool(p.send_messages)
+        caps["attach"] = bool(p.attach_files)
+        caps["embed"] = bool(p.embed_links)
     except Exception:
-        return {"send": True, "attach": True}
+        return {"send": True, "attach": True, "embed": True}
     return caps
+
+def native_ok(caps: dict, power: str) -> bool:
+    """その火力で直送して403にならないか（添付・埋め込み権限まで見る）。"""
+    if not caps.get("send"):
+        return False
+    if power != "lite" and not caps.get("attach"):
+        return False
+    if power == "heavy" and not caps.get("embed"):
+        return False
+    return True
 
 def _passes_ignore(user_id: int, ch) -> bool:
     pats = cfg(user_id)["ignore"]
@@ -1279,7 +1325,12 @@ async def run_spam(channel, followup, guild, count, mention, state, roles):
         fail += 1
         note(state, "task-fail", "[送信] ❌ 全候補失敗のメッセージあり")
 
-    await asyncio.gather(*(one(i) for i in range(count)))
+    # 1通目だけ直列で撃って経路の生死を確定 → 2通目以降は確定後に並列
+    if count > 0:
+        await one(0)
+    rest = [one(i) for i in range(1, count)]
+    if rest:
+        await asyncio.gather(*rest)
     print(f"[送信完了] 成功={ok} 失敗={fail}")
     return ok, fail
 
@@ -1300,7 +1351,7 @@ async def fire_stock(items, guild, mention, roles) -> tuple[int, int]:
         wh = it.followup
         fkey = getattr(wh, "token", None) or "app"
         async with sem:
-            for attempt in range(RETRY_MAX):
+            for attempt in range(BOMB_RETRY_MAX):
                 try:
                     await bucket_for(("fu", fkey), FOLLOWUP_BURST, FOLLOWUP_PER).acquire()
                     await wh.send(content=body, allowed_mentions=am, wait=False)
@@ -1615,12 +1666,12 @@ class SpamView(ui.View):
         roles = c["roles"]
 
         me = await get_bot_member(guild) if guild else None
-        caps = channel_caps(channel, me, interaction.user) if guild else {"send": True, "attach": True}
+        caps = channel_caps(channel, me, interaction.user) if guild else {"send": True, "attach": True, "embed": True}
 
         pool = get_pool(self.owner_id)
         cid = getattr(channel, "id", None)
-        native = bool(me) and channel is not None and caps["send"]
-        use_webhook = bool(me) and channel is not None and caps["send"]
+        use_webhook = bool(me) and channel is not None
+        native = use_webhook and native_ok(caps, power)
         state = new_state(native, caps["attach"], power,
                           allow_followup=True, webhook=use_webhook, interval=c["interval"])
         state["pool"] = pool
@@ -1644,11 +1695,16 @@ class SpamView(ui.View):
             except Exception:
                 pass
 
-        lanes = len(pool.candidates(cid))
+        lanes = len(pool.candidates(cid)) if native else 0
         if not native and not use_webhook:
             count = min(count, TOKEN_CAPACITY)
 
-        route = f"直送{lanes}レーン" if lanes else ("webhook" if use_webhook else f"followup(最大{TOKEN_CAPACITY}通)")
+        if lanes:
+            route = f"直送{lanes}レーン"
+        elif use_webhook:
+            route = "webhook"
+        else:
+            route = f"followup(最大{TOKEN_CAPACITY}通)"
         print(f"[開始] 回数={count} 経路={route} 火力={power}")
         try:
             await run_spam(channel, interaction.followup, guild, count,
@@ -1852,8 +1908,9 @@ class SpamAllView(ui.View):
                 ch = guild.get_channel(cid) if guild else None
             except Exception:
                 ch = None
-            state = new_state(True, True, power, allow_followup=False,
-                              webhook=True, interval=c["interval"])
+            caps = channel_caps(ch, me, user) if ch is not None else {"send": True, "attach": True, "embed": True}
+            state = new_state(native_ok(caps, power), caps["attach"], power,
+                              allow_followup=False, webhook=True, interval=c["interval"])
             state["pool"] = pool
             ok_sum = fail_sum = 0
             reason = None
@@ -1928,6 +1985,13 @@ async def on_tree_error(interaction: discord.Interaction, error: Exception):
 @app_commands.describe(everyone="@everyone の扱い（未指定＝自分の設定）")
 @app_commands.choices(everyone=MENTION_CHOICES)
 async def cmd_spam(interaction: discord.Interaction, everyone: Optional[str] = None):
+    # 先にACK（ここで判定をやると3秒を超えて10062で死ぬ）
+    try:
+        await interaction.response.defer(ephemeral=True)
+    except Exception as e:
+        print(f"[spam] defer失敗: {type(e).__name__}: {e}")
+        return
+
     c = cfg(interaction.user.id)
     mode = everyone or c["mention"]
     mention, reason = await resolve_mention(interaction, mode)
@@ -1949,12 +2013,12 @@ async def cmd_spam(interaction: discord.Interaction, everyone: Optional[str] = N
         route = "🪝 webhook"
     else:
         route = f"↩️ followup（最大{TOKEN_CAPACITY}通）"
-    await interaction.response.send_message(
+    await send_panel(
+        interaction,
         f"🤓 **ボタンを押してスパム開始！**\n📋 @everyone: {reason}\n"
         f"🔢 回数: {c['count']}\n🔥 火力: {c['power']}\n🚚 経路: {route}{warn}",
-        view=SpamView(mention=mention, reason=reason, count=c["count"],
-                      owner_id=interaction.user.id),
-        ephemeral=True,
+        SpamView(mention=mention, reason=reason, count=c["count"],
+                 owner_id=interaction.user.id),
     )
 
 # ==============================
@@ -1966,20 +2030,26 @@ async def cmd_spam(interaction: discord.Interaction, everyone: Optional[str] = N
 @app_commands.describe(everyone="@everyone の扱い（未指定＝自分の設定）")
 @app_commands.choices(everyone=MENTION_CHOICES)
 async def cmd_bomb(interaction: discord.Interaction, everyone: Optional[str] = None):
+    try:
+        await interaction.response.defer(ephemeral=True)
+    except Exception as e:
+        print(f"[bomb] defer失敗: {type(e).__name__}: {e}")
+        return
+
     c = cfg(interaction.user.id)
     mode = everyone or c["mention"]
     mention, reason = await resolve_mention(interaction, mode)
 
     stock = len(stock_live(interaction.user.id))
-    await interaction.response.send_message(
+    await send_panel(
+        interaction,
         f"💣 **弾倉パネル**（followupのみ・Bot未導入でも可）\n"
         f"📋 @everyone: {reason}\n"
         f"🧺 弾倉: {stock}発\n"
         f"-# 🧺 1回で {SHOTS_PER_PRESS}発 貯まります（最大{STOCK_MAX}発・{int(STOCK_TTL / 60)}分有効）\n"
         f"-# 他のchでも `/bomb` を開いて🧺を押せば、この弾倉に合流します\n"
         f"-# 🚀 で全ch一斉発射 / 🗑 で破棄",
-        view=BombView(mention=mention, owner_id=interaction.user.id),
-        ephemeral=True,
+        BombView(mention=mention, owner_id=interaction.user.id),
     )
 
 # ==============================
@@ -2092,6 +2162,12 @@ async def cmd_seedclear(interaction: discord.Interaction):
 async def cmd_spamall(interaction: discord.Interaction, everyone: Optional[str] = None,
                       waves: int = 1, count: Optional[int] = None,
                       full: bool = True):
+    try:
+        await interaction.response.defer(ephemeral=True)
+    except Exception as e:
+        print(f"[spamall] defer失敗: {type(e).__name__}: {e}")
+        return
+
     c = cfg(interaction.user.id)
     mode = everyone or c["mention"]
     mention, reason = await resolve_mention(interaction, mode)
@@ -2129,11 +2205,11 @@ async def cmd_spamall(interaction: discord.Interaction, everyone: Optional[str] 
     elif not seeds:
         head += "\n## ⚠️ **設置なし。`/seed` → 🧬 で増やすか `/setauto on`。**"
 
-    await interaction.response.send_message(
+    await send_panel(
+        interaction,
         head,
-        view=SpamAllView(mention=mention, reason=reason, count=want,
-                         owner_id=interaction.user.id, waves=waves, full=full),
-        ephemeral=True,
+        SpamAllView(mention=mention, reason=reason, count=want,
+                    owner_id=interaction.user.id, waves=waves, full=full),
     )
 
 # ==============================
@@ -2771,6 +2847,7 @@ async def cmd_permcheck(interaction: discord.Interaction):
     pool = get_pool(interaction.user.id)
     cid = getattr(ch, "id", None)
     now = time.monotonic()
+    caps = channel_caps(ch, me, user)
     lines = [
         f"channel: {ch} ({type(ch).__name__}) id={cid}",
         f"user: {user} ({type(user).__name__})",
@@ -2778,6 +2855,8 @@ async def cmd_permcheck(interaction: discord.Interaction):
         f"guild.me: {getattr(guild, 'me', None)}",
         f"モード: {'自動' if c['auto'] else '手動'} / ユーザートークン {len(c['usertokens'])}件",
         f"owner一致: {guild.owner_id == getattr(user, 'id', None)}",
+        f"caps: send={caps['send']} attach={caps['attach']} embed={caps['embed']}",
+        f"native可否(火力{c['power']}): {native_ok(caps, c['power'])}",
         fmt("payload(user)", lambda: interaction.permissions.value),
         fmt("payload(app)", lambda: interaction.app_permissions.value),
         fmt("payload(user).mention_everyone", lambda: interaction.permissions.mention_everyone),
