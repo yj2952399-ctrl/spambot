@@ -2,7 +2,8 @@ print("✅ ✅ ✅ プログラム開始！一番最初の行まで到達！")
 
 # ============================================================
 # 外部専用版（seed手動 / ユーザートークン自動 を切替）
-#  - webhookは一切使わない（経路は 直送 → followup の2段のみ）
+#  - Bot直送は既定OFF（外部アプリは鯖に居ないため）。/setnative on で復活
+#  - 既定の経路は followup 一本。バケットで律速せず、429は個別に待って再送
 #  - 自動モード: ユーザートークンで直送。seedも🧬も不要・5通制限なし
 #  - 手動モード: seed + 🧬（5通/本）で送る従来動作
 #  - seedはインタラクショントークン直（create_webhookの往復なし）
@@ -11,11 +12,9 @@ print("✅ ✅ ✅ プログラム開始！一番最初の行まで到達！")
 #  - バケットは アプリ共有 / seedトークン / ユーザー×チャンネル で分離
 #  - discord.py 2.6.2 の HTTPClient API（loop必須 / tokenはstatic_login / params方式）に追従
 #  - サブBotトークンは 番号 / 名前 / 一括 で解除できる
-#  - 死んだレーンは (レーン×チャンネル) 単位でTTL付き回避。全滅時は followup へ退避
-#  - 50001(Missing Access) はレーンとギルドを丸ごと回避（以降その鯖で直送しない）
+#  - 死んだレーンは (レーン×チャンネル) 単位でTTL付き回避。50001はギルドごと回避
 #  - /fixpool で鯖に居ない・無効なレーンを実体ごと削除
 #  - 速度重視: 偵察なし・全弾を最初から並列
-#  - 直送可否はキャッシュ済みの guild.me だけで判定（fetchしない＝待ちも403も無し）
 #  - /bomb: 外部モード専用の弾倉。🧺1回で5発、ch横断で共有、🚀で全ch一斉
 #  - コマンドは必ず先にdefer（3秒超えの10062 Unknown interaction を防ぐ）
 # ============================================================
@@ -120,6 +119,9 @@ BOT_TOKEN = os.environ.get("BOT_TOKEN", None)
 if not BOT_TOKEN:
     print("WARNING: BOT_TOKEN 未設定")
 
+# Bot直送（Bot API）を使うか。外部アプリは鯖に居ないので既定OFF
+NATIVE_ENABLED = os.environ.get("NATIVE", "0").strip() in ("1", "on", "true", "yes")
+
 RAID_HEADER = "# raid by TOISHIN!!!!!!!!"
 DEFAULT_SERVER_NAME = "トイ神の集い"
 DEFAULT_DESCRIPTION = "Orangestarは神！！！！今すぐOrangestarの曲を聴いて君も蜜柑星人になろう🍊https://youtube.com/@orangestaras?si=WfcQEqBYvcgqC7PT"
@@ -139,12 +141,11 @@ USER_BUCKET_PER = 5.0
 # seed（インタラクショントークン）はトークン単位で 5通/5秒
 SEED_BUCKET_BURST = 5.0
 SEED_BUCKET_PER = 5.0
-# インタラクションのfollowup（返信）は interaction 単位で 5通/5秒
-FOLLOWUP_BURST = 5.0
-FOLLOWUP_PER = 5.0
 # コマンドの返答は控えめに
 REPLY_BURST = 3.0
 REPLY_PER = 5.0
+# followup は 5通/5秒。ただし待たずに撃ち、429だけ個別に待つ
+FOLLOWUP_WAIT_MAX = 5
 
 # 死んだレーンを再試行するまでの猶予（秒）
 LANE_DEAD_TTL = 300
@@ -936,7 +937,7 @@ def note(state, key: str, msg: str):
     print(msg)
 
 def cached_bot_member(guild):
-    """キャッシュだけ見る（fetchしない＝待ちゼロ）。直送可否の判定に使う。"""
+    """キャッシュだけ見る（fetchしない＝待ちゼロ）。"""
     if guild is None:
         return None
     return guild.me
@@ -1231,7 +1232,7 @@ async def deliver(content, mention, channel, followup, state, roles, embeds=None
     pool = state.get("pool")
     route = state.get("route", "followup")
 
-    # 1) 直送レーン
+    # 1) 直送レーン（NATIVE_ENABLED のときだけ）
     if route == "native":
         if ch_id is None or pool is None:
             _demote(state, "followup")
@@ -1272,26 +1273,34 @@ async def deliver(content, mention, channel, followup, state, roles, embeds=None
                 return False
         route = state.get("route", "followup")
 
-    # 2) followup（最後の砦。interaction単位の枠で回す＝貯めた分は並列に撃てる）
+    # 2) followup（待たずに撃つ。429だけ個別に待って再送）
     if route == "followup" and followup is not None and state.get("allow_followup", True):
-        try:
-            fkey = getattr(followup, "token", None) or "app"
-            await bucket_for(("fu", fkey), FOLLOWUP_BURST, FOLLOWUP_PER).acquire()
-            kw = {"content": content, "embeds": embeds or [], "allowed_mentions": am}
-            # file=None をそのまま渡すと handle_message_parameters が落ちるので条件付き
-            file = take_file(state, force=True)
-            if file is not None:
-                kw["file"] = file
-            await followup.send(**kw)
-            return True
-        except discord.Forbidden:
-            state["allow_followup"] = False
-            note(state, "no-followup", "[送信] ❌ followupも拒否")
-        except discord.HTTPException as e:
-            note(state, f"fuhttp:{getattr(e, 'status', '?')}",
-                 f"[送信] ⚠️ followup HTTP {getattr(e, 'status', '?')}")
-        except Exception as e:
-            note(state, f"fu:{type(e).__name__}", f"[送信] ❌ {type(e).__name__}: {e}")
+        for attempt in range(FOLLOWUP_WAIT_MAX):
+            try:
+                kw = {"content": content, "embeds": embeds or [], "allowed_mentions": am}
+                file = take_file(state, force=True)
+                if file is not None:
+                    kw["file"] = file
+                await followup.send(**kw)
+                return True
+            except discord.Forbidden:
+                state["allow_followup"] = False
+                note(state, "no-followup", "[送信] ❌ followupも拒否")
+                break
+            except discord.HTTPException as e:
+                st = getattr(e, "status", 0)
+                if st == 429:
+                    await asyncio.sleep(float(getattr(e, "retry_after", None) or 0.8) + 0.05)
+                    continue
+                if st in (401, 404):
+                    state["allow_followup"] = False
+                    note(state, f"fuhttp:{st}", f"[送信] ❌ followup HTTP {st}")
+                    break
+                note(state, f"fuhttp:{st or '?'}", f"[送信] ⚠️ followup HTTP {st or '?'}")
+                return False
+            except Exception as e:
+                note(state, f"fu:{type(e).__name__}", f"[送信] ❌ {type(e).__name__}: {e}")
+                break
 
     return False
 
@@ -1327,7 +1336,6 @@ async def run_spam(channel, followup, guild, count, mention, state, roles):
         fail += 1
         note(state, "task-fail", "[送信] ❌ 全候補失敗のメッセージあり")
 
-    # 全弾を同時に撃つ。落ちた弾はその場で followup に降りるだけ。
     await asyncio.gather(*(one(i) for i in range(count)))
     print(f"[送信完了] 成功={ok} 失敗={fail} 経路={state.get('route')}")
     return ok, fail
@@ -1347,11 +1355,9 @@ async def fire_stock(items, guild, mention, roles) -> tuple[int, int]:
     async def shot(it: discord.Interaction):
         nonlocal ok, fail
         wh = it.followup
-        fkey = getattr(wh, "token", None) or "app"
         async with sem:
             for attempt in range(BOMB_RETRY_MAX):
                 try:
-                    await bucket_for(("fu", fkey), FOLLOWUP_BURST, FOLLOWUP_PER).acquire()
                     await wh.send(content=body, allowed_mentions=am, wait=False)
                     ok += 1
                     return
@@ -1467,7 +1473,7 @@ async def run_spam_seed(seeds: list[dict], channel, guild, count, mention, state
     interval = state.get("interval", 0.0)
     ch_id = getattr(channel, "id", None)
     gid = getattr(guild, "id", None)
-    can_fb = (channel is not None and pool is not None
+    can_fb = (NATIVE_ENABLED and channel is not None and pool is not None
               and not native_blocked(ch_id, gid) and bool(pool.candidates(ch_id)))
 
     lock = asyncio.Lock()
@@ -1633,14 +1639,13 @@ class SpamView(ui.View):
         power = c["power"]
         roles = c["roles"]
 
-        # fetchせずキャッシュだけで直送可否を決める（待ちゼロ・403ゼロ）
         me = cached_bot_member(guild)
         caps = channel_caps(channel, me, interaction.user) if guild else {"send": True, "attach": True, "embed": True, "known": False}
 
         pool = get_pool(self.owner_id)
         cid = getattr(channel, "id", None)
         gid = getattr(guild, "id", None)
-        native = (me is not None and native_ok(caps, power)
+        native = (NATIVE_ENABLED and me is not None and native_ok(caps, power)
                   and not native_blocked(cid, gid))
         state = new_state(native, caps["attach"], power,
                           allow_followup=True, interval=c["interval"])
@@ -1658,13 +1663,10 @@ class SpamView(ui.View):
                 traceback.print_exc()
             return
 
-        if not native:
-            count = min(count, TOKEN_CAPACITY)
-
         lanes = len(pool.candidates(cid)) if native else 0
-        route = f"直送{lanes}レーン" if lanes else f"followup(最大{TOKEN_CAPACITY}通)"
+        route = f"直送{lanes}レーン" if lanes else "followup"
         print(f"[開始] 回数={count} 経路={route} 火力={power} "
-              f"me={me is not None} 直送不可記憶={native_blocked(cid, gid)}")
+              f"native有効={NATIVE_ENABLED} me={me is not None}")
         try:
             await run_spam(channel, interaction.followup, guild, count,
                            self.mention, state, roles)
@@ -1868,7 +1870,7 @@ class SpamAllView(ui.View):
             except Exception:
                 ch = None
             caps = channel_caps(ch, me, user) if ch is not None else {"send": True, "attach": True, "embed": True, "known": False}
-            native = (me is not None and native_ok(caps, power)
+            native = (NATIVE_ENABLED and me is not None and native_ok(caps, power)
                       and not native_blocked(cid, gid))
             state = new_state(native, caps["attach"], power,
                               allow_followup=False, interval=c["interval"])
@@ -1957,11 +1959,7 @@ async def cmd_spam(interaction: discord.Interaction, everyone: Optional[str] = N
     mode = everyone or c["mention"]
     mention, reason = await resolve_mention(interaction, mode)
 
-    warn = ""
     me = cached_bot_member(interaction.guild)
-    if interaction.guild and me is None and not c["auto"]:
-        warn = f"\n## ⚠️ **外部モード（followupのみ・最大{TOKEN_CAPACITY}通）**"
-
     pool = get_pool(interaction.user.id)
     cid = getattr(interaction.channel, "id", None)
     gid = getattr(interaction.guild, "id", None)
@@ -1969,12 +1967,17 @@ async def cmd_spam(interaction: discord.Interaction, everyone: Optional[str] = N
     users = len(alive_usersenders(interaction.user.id))
     if c["auto"] and users:
         route = f"🧑 自動 {users}アカウント"
-    elif lanes and me is not None and not native_blocked(cid, gid):
+    elif NATIVE_ENABLED and lanes and me is not None and not native_blocked(cid, gid):
         route = f"🛰 {lanes}レーン"
     else:
-        route = f"↩️ followup（最大{TOKEN_CAPACITY}通）"
-        if native_blocked(cid, gid):
-            warn += "\n-# 直送は先ほど403だったため followup から始めます"
+        route = f"↩️ followup（{c['count']}通・同時発射）"
+
+    warn = ""
+    if not NATIVE_ENABLED:
+        warn = "\n-# 直送OFF（外部モード）。`/setnative on` でBot直送も使えます。"
+    elif lanes and native_blocked(cid, gid):
+        warn = "\n-# このchは直送403のため followup で送ります。"
+
     await send_panel(
         interaction,
         f"🤓 **ボタンを押してスパム開始！**\n📋 @everyone: {reason}\n"
@@ -2167,6 +2170,28 @@ async def cmd_spamall(interaction: discord.Interaction, everyone: Optional[str] 
     )
 
 # ==============================
+# /setnative
+# ==============================
+@tree.command(name="setnative", description="Bot直送のON/OFF（Botを鯖に入れている時だけON）")
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+@app_commands.choices(mode=[
+    app_commands.Choice(name="ON（Bot直送を使う）", value="on"),
+    app_commands.Choice(name="OFF（followupのみ・既定）", value="off"),
+])
+async def cmd_setnative(interaction: discord.Interaction, mode: str):
+    global NATIVE_ENABLED
+    NATIVE_ENABLED = mode == "on"
+    clear_native_block()
+    if NATIVE_ENABLED:
+        msg = ("# ✅ **直送 ON**\n"
+               "Botが鯖に居る場合のみ有効です。403になったchは自動で followup に落ちます。\n"
+               "-# 再起動後は環境変数 `NATIVE=1` で維持できます。")
+    else:
+        msg = "# ✅ **直送 OFF（followupのみ）**"
+    await interaction.response.send_message(msg, ephemeral=True)
+
+# ==============================
 # /setauto
 # ==============================
 @tree.command(name="setauto", description="ユーザートークンでの自動送信を切り替えます")
@@ -2309,19 +2334,16 @@ async def cmd_setcount(interaction: discord.Interaction, count: int):
     c = cfg(interaction.user.id)
     c["count"] = count
     save_cfg()
-    need = -(-count // TOKEN_CAPACITY)
-    warn = ""
-    if count > TOKEN_CAPACITY:
-        warn = (f"\n## ℹ️ **手動モードなら 1ch あたり 🧬×{need} 本必要です。**"
-                f"\n-# 自動モードなら seed 不要。")
     await interaction.response.send_message(
-        f"# ✅ **送信回数を {count}回 に変更しました。**{warn}", ephemeral=True
+        f"# ✅ **送信回数を {count}回 に変更しました。**\n"
+        f"-# followupは 5通/5秒 で流れます（超過分は自動で待機）。",
+        ephemeral=True,
     )
 
 # ==============================
 # /setinterval
 # ==============================
-@tree.command(name="setinterval", description="自分の送信間隔を変更（0 = 最速・バケット任せ）")
+@tree.command(name="setinterval", description="自分の送信間隔を変更（0 = 最速・429任せ）")
 @app_commands.allowed_installs(guilds=True, users=True)
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 @app_commands.describe(interval="送信間隔（秒）。0で最速")
@@ -2332,7 +2354,7 @@ async def cmd_setinterval(interaction: discord.Interaction, interval: float):
     c = cfg(interaction.user.id)
     c["interval"] = interval
     save_cfg()
-    note_txt = "（バケット上限で自動制御）" if interval == 0 else ""
+    note_txt = "（429の retry_after で自動制御）" if interval == 0 else ""
     await interaction.response.send_message(
         f"# ✅ **送信間隔を {interval}秒 に変更しました。**{note_txt}", ephemeral=True
     )
@@ -2412,7 +2434,6 @@ async def cmd_addtoken(interaction: discord.Interaction, token: str, label: str 
             await safe_reply(interaction, "# ⚠️ **既に登録済みのトークンです。**")
             return
 
-        # まず軽く検証（Botトークンなので "Bot " 接頭辞つきで1発だけ）
         status, me = 0, None
         try:
             status, me = await asyncio.wait_for(_bot_me(token), timeout=15)
@@ -2451,7 +2472,6 @@ async def cmd_addtoken(interaction: discord.Interaction, token: str, label: str 
             )
             return
 
-        # この鯖に居るか確認（居ないと毎回403で詰まるので警告）
         note_txt = ""
         if interaction.guild_id is not None and s.user_id is not None:
             try:
@@ -2745,6 +2765,7 @@ async def cmd_myconfig(interaction: discord.Interaction):
     await interaction.response.send_message(
         f"# ⚙️ 自分の設定\n"
         f"モード: **{'🧑 自動' if c['auto'] else '🛰 手動(seed)'}**\n"
+        f"直送: **{'ON' if NATIVE_ENABLED else 'OFF'}**\n"
         f"火力: **{c['power']}**\n"
         f"回数: **{c['count']}**\n"
         f"間隔: **{c['interval']}秒**\n"
@@ -2807,6 +2828,7 @@ async def cmd_permcheck(interaction: discord.Interaction):
         f"user: {user} ({type(user).__name__})",
         f"bot(cache): {me} ({type(me).__name__})",
         f"guild.me: {getattr(guild, 'me', None)}",
+        f"直送: {'ON' if NATIVE_ENABLED else 'OFF'}",
         f"モード: {'自動' if c['auto'] else '手動'} / ユーザートークン {len(c['usertokens'])}件",
         f"owner一致: {guild.owner_id == getattr(user, 'id', None)}",
         f"caps: send={caps['send']} attach={caps['attach']} embed={caps['embed']}",
@@ -2889,6 +2911,7 @@ async def on_ready():
         synced = await tree.sync()
         print(f"Bot起動: {bot.user}")
         print(f"同期完了: {[c.name for c in synced]}")
+        print(f"直送: {'ON' if NATIVE_ENABLED else 'OFF（外部モード）'}")
     except Exception as e:
         print(f"コマンド同期エラー: {type(e).__name__}: {e}")
 
