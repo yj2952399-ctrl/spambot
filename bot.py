@@ -16,7 +16,7 @@ print("✅ ✅ ✅ プログラム開始！一番最初の行まで到達！")
 #  - 死んだレーンは (レーン×チャンネル) 単位でTTL付き回避。50001はギルドごと回避
 #  - /fixpool で鯖に居ない・無効なレーンを実体ごと削除
 #  - 速度重視: 偵察なし・全弾を最初から並列
-#  - /bomb: 外部モード専用の弾倉。🧺1回で5発、ch横断で共有、🚀で全ch一斉
+#  - /bomb: 外部モード専用の弾倉。🧺1回で5発。弾倉はチャンネルごと（横断しない）
 #  - コマンドは必ず先にdefer（3秒超えの10062 Unknown interaction を防ぐ）
 # ============================================================
 
@@ -386,26 +386,49 @@ def active_of(user_id: int) -> int:
     return ACTIVE.get(user_id, 0)
 
 # ==============================
-# 🧺 弾倉（/bomb 用・ユーザー単位でチャンネル横断共有）
+# 🧺 弾倉（/bomb 用・ユーザー×チャンネル単位。横断しない）
 # ==============================
-STOCK: dict[int, list[tuple[float, discord.Interaction]]] = {}
+StockKey = tuple[int, Optional[int]]
+STOCK: dict[StockKey, list[tuple[float, discord.Interaction]]] = {}
 
-def stock_live(user_id: int) -> list[tuple[float, discord.Interaction]]:
+def _stock_key(user_id: int, channel_id: Optional[int]) -> StockKey:
+    return (int(user_id), channel_id)
+
+def stock_live(user_id: int, channel_id: Optional[int]) -> list[tuple[float, discord.Interaction]]:
+    key = _stock_key(user_id, channel_id)
     now = time.monotonic()
-    items = [(t, it) for (t, it) in STOCK.get(user_id, []) if now - t < STOCK_TTL]
+    items = [(t, it) for (t, it) in STOCK.get(key, []) if now - t < STOCK_TTL]
     if items:
-        STOCK[user_id] = items
+        STOCK[key] = items
     else:
-        STOCK.pop(user_id, None)
+        STOCK.pop(key, None)
     return items
 
-def stock_put(user_id: int, interaction: discord.Interaction, shots: int) -> int:
-    items = stock_live(user_id)
+def stock_put(user_id: int, channel_id: Optional[int],
+              interaction: discord.Interaction, shots: int) -> int:
+    key = _stock_key(user_id, channel_id)
+    items = stock_live(user_id, channel_id)
     now = time.monotonic()
     for _ in range(max(1, int(shots))):
         items.append((now, interaction))
-    STOCK[user_id] = items
+    STOCK[key] = items
     return len(items)
+
+def stock_drop(user_id: int, channel_id: Optional[int]) -> int:
+    key = _stock_key(user_id, channel_id)
+    n = len(stock_live(user_id, channel_id))
+    STOCK.pop(key, None)
+    return n
+
+def stock_prune():
+    """TTL切れの弾倉を掃除する（コマンド実行時に軽く呼ぶ）。"""
+    now = time.monotonic()
+    for key, items in list(STOCK.items()):
+        live = [(t, it) for (t, it) in items if now - t < STOCK_TTL]
+        if live:
+            STOCK[key] = live
+        else:
+            STOCK.pop(key, None)
 
 # ==============================
 # ✅ 直送不可の記憶（403の無駄打ち防止）
@@ -1687,13 +1710,14 @@ class SpamView(ui.View):
             traceback.print_exc()
 
 # ==============================
-# View（/bomb・外部モード専用の弾倉）
+# View（/bomb・外部モード専用・チャンネル別の弾倉）
 # ==============================
 class BombView(ui.View):
-    def __init__(self, mention: bool, owner_id: int):
+    def __init__(self, mention: bool, owner_id: int, channel_id: Optional[int]):
         super().__init__(timeout=None)
         self.mention = mention
         self.owner_id = owner_id
+        self.channel_id = channel_id
 
     async def _guard(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.owner_id:
@@ -1714,20 +1738,22 @@ class BombView(ui.View):
             print(f"[弾倉] defer失敗: {type(e).__name__}: {e}")
             return
 
-        have = len(stock_live(interaction.user.id))
+        cid = interaction.channel_id
+        have = len(stock_live(interaction.user.id, cid))
         if have + SHOTS_PER_PRESS > STOCK_MAX:
             await safe_reply(
                 interaction,
-                f"## ⚠️ **弾倉が満杯です（{have}/{STOCK_MAX}発）**\n-# 🚀 で撃ってください。",
+                f"## ⚠️ **このチャンネルの弾倉が満杯です（{have}/{STOCK_MAX}発）**\n"
+                f"-# 🚀 で撃ってください。",
             )
             return
 
-        n = stock_put(interaction.user.id, interaction, SHOTS_PER_PRESS)
-        print(f"[弾倉] {n}発")
+        n = stock_put(interaction.user.id, cid, interaction, SHOTS_PER_PRESS)
+        print(f"[弾倉] ch={cid} {n}発")
         await safe_reply(
             interaction,
             f"🧺 **+{SHOTS_PER_PRESS}発 → {n}発**\n"
-            f"-# 残り {int(STOCK_TTL / 60)} 分有効。他のchで貯めても同じ弾倉に入ります。",
+            f"-# 残り {int(STOCK_TTL / 60)} 分有効。このチャンネル専用の弾倉です。",
         )
 
     @ui.button(label="爆撃", style=discord.ButtonStyle.danger, emoji="🚀")
@@ -1740,17 +1766,21 @@ class BombView(ui.View):
             print(f"[爆撃] defer失敗: {type(e).__name__}: {e}")
             return
 
-        items = [it for _, it in stock_live(interaction.user.id)]
+        cid = interaction.channel_id
+        items = [it for _, it in stock_live(interaction.user.id, cid)]
         if not items:
-            await safe_reply(interaction, "## ℹ️ **弾倉が空です。**\n🧺 を押して貯めてください。")
+            await safe_reply(
+                interaction,
+                "## ℹ️ **このチャンネルの弾倉は空です。**\n🧺 を押して貯めてください。",
+            )
             return
-        STOCK.pop(interaction.user.id, None)
+        stock_drop(interaction.user.id, cid)
 
         c = cfg(self.owner_id)
         roles = c["roles"]
         guild = interaction.guild
 
-        print(f"[爆撃] {len(items)}発")
+        print(f"[爆撃] ch={cid} {len(items)}発")
         try:
             ok, fail = await fire_stock(items, guild, self.mention, roles)
         except Exception as e:
@@ -1767,9 +1797,8 @@ class BombView(ui.View):
             await interaction.response.defer(ephemeral=True)
         except Exception:
             return
-        n = len(stock_live(interaction.user.id))
-        STOCK.pop(interaction.user.id, None)
-        await safe_reply(interaction, f"🗑 **{n}発 破棄しました**")
+        n = stock_drop(interaction.user.id, interaction.channel_id)
+        await safe_reply(interaction, f"🗑 **このチャンネルの {n}発 を破棄しました**")
 
 class SpamAllView(ui.View):
     def __init__(self, mention: bool, reason: str, count: int, owner_id: int,
@@ -1999,9 +2028,9 @@ async def cmd_spam(interaction: discord.Interaction, everyone: Optional[str] = N
     )
 
 # ==============================
-# /bomb（外部モード専用・弾倉）
+# /bomb（外部モード専用・チャンネル別の弾倉）
 # ==============================
-@tree.command(name="bomb", description="🧺で貯めて🚀で一斉発射（外部モード専用・ch横断共有）")
+@tree.command(name="bomb", description="🧺で貯めて🚀で一斉発射（チャンネルごとの弾倉）")
 @app_commands.allowed_installs(guilds=True, users=True)
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 @app_commands.describe(everyone="@everyone の扱い（未指定＝自分の設定）")
@@ -2013,20 +2042,22 @@ async def cmd_bomb(interaction: discord.Interaction, everyone: Optional[str] = N
         print(f"[bomb] defer失敗: {type(e).__name__}: {e}")
         return
 
+    stock_prune()
     c = cfg(interaction.user.id)
     mode = everyone or c["mention"]
     mention, reason = await resolve_mention(interaction, mode)
 
-    stock = len(stock_live(interaction.user.id))
+    cid = interaction.channel_id
+    stock = len(stock_live(interaction.user.id, cid))
     await send_panel(
         interaction,
-        f"💣 **弾倉パネル**（followupのみ・Bot未導入でも可）\n"
+        f"💣 **このチャンネルの弾倉**（followupのみ・Bot未導入でも可）\n"
         f"📋 @everyone: {reason}\n"
         f"🧺 弾倉: {stock}発\n"
         f"-# 🧺 1回で {SHOTS_PER_PRESS}発 貯まります（最大{STOCK_MAX}発・{int(STOCK_TTL / 60)}分有効）\n"
-        f"-# 他のchでも `/bomb` を開いて🧺を押せば、この弾倉に合流します\n"
-        f"-# 🚀 で全ch一斉発射 / 🗑 で破棄",
-        BombView(mention=mention, owner_id=interaction.user.id),
+        f"-# 弾倉はチャンネルごとです。他chの分とは混ざりません\n"
+        f"-# 🚀 でこのチャンネルに一斉発射 / 🗑 で破棄",
+        BombView(mention=mention, owner_id=interaction.user.id, channel_id=cid),
     )
 
 # ==============================
@@ -2859,7 +2890,7 @@ async def cmd_permcheck(interaction: discord.Interaction):
     lines.append(f"設置ch数: {len({s['channel_id'] for s in user_seeds(interaction.guild_id, interaction.user.id)})}")
     lines.append(f"総容量: {sum(seed_remaining(s) for s in user_seeds(interaction.guild_id, interaction.user.id))}")
     lines.append(f"実行中: {active_of(interaction.user.id)}")
-    lines.append(f"弾倉: {len(stock_live(interaction.user.id))}発")
+    lines.append(f"このchの弾倉: {len(stock_live(interaction.user.id, cid))}発")
     lines.append(f"send_message: params方式={_accepts(bot.http.send_message, 'params')} / "
                  f"content方式={_accepts(bot.http.send_message, 'content')}")
     lines.append(f"discord.py: {discord.__version__}")
