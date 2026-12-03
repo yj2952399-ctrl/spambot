@@ -4,6 +4,7 @@ print("✅ ✅ ✅ プログラム開始！一番最初の行まで到達！")
 # 外部専用版（seed手動 / ユーザートークン自動 を切替）
 #  - Bot直送は既定OFF（外部アプリは鯖に居ないため）。/setnative on で復活
 #  - 既定の経路は followup 一本。バケットで律速せず、429は個別に待って再送
+#  - メンバー取得(fetch_member)はキャッシュのみ。404は鯖ごとに120秒記憶
 #  - 自動モード: ユーザートークンで直送。seedも🧬も不要・5通制限なし
 #  - 手動モード: seed + 🧬（5通/本）で送る従来動作
 #  - seedはインタラクショントークン直（create_webhookの往復なし）
@@ -144,8 +145,10 @@ SEED_BUCKET_PER = 5.0
 # コマンドの返答は控えめに
 REPLY_BURST = 3.0
 REPLY_PER = 5.0
-# followup は 5通/5秒。ただし待たずに撃ち、429だけ個別に待つ
-FOLLOWUP_WAIT_MAX = 5
+# followup は待たずに撃ち、429だけ個別に待って再送
+FOLLOWUP_WAIT_MAX = 8
+# メンバー取得の404を記憶する時間（秒）
+ABSENT_TTL = 120
 
 # 死んだレーンを再試行するまでの猶予（秒）
 LANE_DEAD_TTL = 300
@@ -942,11 +945,17 @@ def cached_bot_member(guild):
         return None
     return guild.me
 
+# メンバー取得に失敗した鯖（fetchの404を繰り返さない）
+_absent_guilds: dict[int, float] = {}
+
 async def get_bot_member(guild):
     if guild is None:
         return None
     if guild.me:
         return guild.me
+    gid = getattr(guild, "id", None)
+    if gid is not None and _absent_guilds.get(gid, 0.0) > time.monotonic():
+        return None
     if bot.user:
         m = guild.get_member(bot.user.id)
         if m is not None:
@@ -954,6 +963,8 @@ async def get_bot_member(guild):
         try:
             return await guild.fetch_member(bot.user.id)
         except Exception:
+            if gid is not None:
+                _absent_guilds[gid] = time.monotonic() + ABSENT_TTL
             return None
     return None
 
@@ -1132,10 +1143,11 @@ async def resolve_mention(interaction, mode: str) -> tuple[bool, str]:
     if channel is None:
         return True, "✅ チャンネル不明→つける"
 
+    # ここは fetch しない（Memberはキャッシュ済み、Botは guild.me だけ見る）
     user = await _resolve_member(guild, interaction.user)
     user_ok = judge_mention_for(channel, user, getattr(interaction, "permissions", None))
 
-    me = await get_bot_member(guild)
+    me = cached_bot_member(guild)
     bot_ok = judge_mention_for(channel, me, getattr(interaction, "app_permissions", None))
 
     print(
