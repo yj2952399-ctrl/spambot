@@ -11,9 +11,11 @@ print("✅ ✅ ✅ プログラム開始！一番最初の行まで到達！")
 #  - サブBotトークンは 番号 / 名前 / 一括 で解除できる
 #  - 死んだレーンは (レーン×チャンネル) 単位でTTL付き回避。全滅時は webhook→followup へ退避
 #  - /fixpool で鯖に居ない・無効なレーンを実体ごと削除
-#  - 速度重視: 偵察なしで最初から全弾並列。落ちた弾だけがその場で webhook/followup へ降りる
-#  - webhookは必要数ロック内で並列生成（5回分の生成往復をしない）
-#  - 直送不可のchは記憶して次回以降スキップ（403の無駄打ちをしない）
+#  - 速度重視: 偵察なし・全弾を最初から並列
+#  - 直送可否はキャッシュ済みの guild.me だけで判定（fetchしない＝待ちも403も無し）
+#  - 居ない/未キャッシュなら最初から webhook。webhookも不可なら followup
+#  - webhookは必要数ロック内で並列生成（生成往復は1回分だけ）
+#  - 直送不可のchは記憶して次回以降スキップ
 #  - /bomb: 外部モード専用の弾倉。🧺1回で5発、ch横断で共有、🚀で全ch一斉
 #  - コマンドは必ず先にdefer（3秒超えの10062 Unknown interaction を防ぐ）
 # ============================================================
@@ -886,11 +888,11 @@ async def drop_sender(pool: TokenPool, token: str) -> bool:
     return False
 
 # ==============================
-# ウェブフック（Botが鯖にいる時だけ使う）
+# ウェブフック
 #  - 1chに複数本持ってローテさせる（1本あたり 5通/2秒）
 #  - 作成はチャンネル単位で直列化し、必要数は並列で作る
 #    （落ちた弾が同時に来ても、生成往復は1回分で済む）
-#  - 事前温めは「直送不可が既に分かっている時」だけ行う
+#  - guild.me の有無は見ない（未キャッシュでも張れる。403なら _wh_dead）
 # ==============================
 _wh_pool: dict[int, list[discord.Webhook]] = {}
 _wh_rr: dict[int, int] = {}
@@ -929,9 +931,6 @@ async def prewarm_webhooks(channel) -> bool:
     cid = getattr(channel, "id", None)
     if cid is None or cid in _wh_dead or _wh_unsupported:
         return False
-    guild = getattr(channel, "guild", None)
-    if guild is None or getattr(guild, "me", None) is None:
-        return False
     try:
         lst = await _ensure_webhooks(cid, channel)
     except Exception as e:
@@ -942,9 +941,6 @@ async def prewarm_webhooks(channel) -> bool:
 async def get_webhook(channel):
     cid = getattr(channel, "id", None)
     if cid is None or cid in _wh_dead or _wh_unsupported:
-        return None
-    guild = getattr(channel, "guild", None)
-    if guild is None or getattr(guild, "me", None) is None:
         return None
 
     lst = _wh_pool.get(cid) or []
@@ -1007,6 +1003,12 @@ def note(state, key: str, msg: str):
         return
     state["said"].add(key)
     print(msg)
+
+def cached_bot_member(guild):
+    """キャッシュだけ見る（fetchしない＝待ちゼロ）。直送可否の判定に使う。"""
+    if guild is None:
+        return None
+    return guild.me
 
 async def get_bot_member(guild):
     if guild is None:
@@ -1320,7 +1322,6 @@ async def deliver(content, mention, channel, followup, state, roles, embeds=None
                 _demote(state, "webhook")
                 note(state, "no-native",
                      f"[送信] ⚠️ 直送403 (code={getattr(e, 'code', '?')}) → webhook/followup")
-                # 他の弾のために、裏でwebhookを温めておく（待たない）
                 if state.get("webhook") and channel is not None:
                     spawn(prewarm_webhooks(channel))
             except RuntimeError:
@@ -1767,15 +1768,14 @@ class SpamView(ui.View):
         power = c["power"]
         roles = c["roles"]
 
-        me = await get_bot_member(guild) if guild else None
+        # fetchせずキャッシュだけで直送可否を決める（待ちゼロ・403ゼロ）
+        me = cached_bot_member(guild)
         caps = channel_caps(channel, me, interaction.user) if guild else {"send": True, "attach": True, "embed": True, "known": False}
 
         pool = get_pool(self.owner_id)
         cid = getattr(channel, "id", None)
-        use_webhook = bool(me) and channel is not None
-        # 直送不可が分かっているchでは最初から webhook/followup へ
-        native = (use_webhook and me is not None
-                  and native_ok(caps, power) and not native_blocked(cid))
+        use_webhook = channel is not None and guild is not None
+        native = (me is not None and native_ok(caps, power) and not native_blocked(cid))
         state = new_state(native, caps["attach"], power,
                           allow_followup=True, webhook=use_webhook, interval=c["interval"])
         state["pool"] = pool
@@ -1792,7 +1792,7 @@ class SpamView(ui.View):
                 traceback.print_exc()
             return
 
-        # 直送を使わないなら、撃つ前にwebhookを温めておく（偵察はしない）
+        # 直送を使わないなら、撃つ前にwebhookを温めておく（偵察ではなく必要作業）
         if not native and use_webhook:
             await prewarm_webhooks(channel)
 
@@ -1807,7 +1807,7 @@ class SpamView(ui.View):
         else:
             route = f"followup(最大{TOKEN_CAPACITY}通)"
         print(f"[開始] 回数={count} 経路={route} 火力={power} "
-              f"直送不可記憶={native_blocked(cid)}")
+              f"me={me is not None} 直送不可記憶={native_blocked(cid)}")
         try:
             await run_spam(channel, interaction.followup, guild, count,
                            self.mention, state, roles)
@@ -1947,7 +1947,7 @@ class SpamAllView(ui.View):
         power = c["power"]
         roles = c["roles"]
         pool = get_pool(self.owner_id)
-        me = await get_bot_member(guild) if guild else None
+        me = cached_bot_member(guild)
         user = await _resolve_member(guild, interaction.user) if guild else None
 
         senders = alive_usersenders(self.owner_id)
@@ -2101,9 +2101,9 @@ async def cmd_spam(interaction: discord.Interaction, everyone: Optional[str] = N
     mention, reason = await resolve_mention(interaction, mode)
 
     warn = ""
-    me = await get_bot_member(interaction.guild) if interaction.guild else None
+    me = cached_bot_member(interaction.guild)
     if interaction.guild and me is None and not c["auto"]:
-        warn = f"\n## ⚠️ **外部モード（followupのみ・最大{TOKEN_CAPACITY}通）**"
+        warn = f"\n## ⚠️ **外部モード（webhook/followupのみ・最大{TOKEN_CAPACITY}通）**"
 
     pool = get_pool(interaction.user.id)
     cid = getattr(interaction.channel, "id", None)
@@ -2111,11 +2111,11 @@ async def cmd_spam(interaction: discord.Interaction, everyone: Optional[str] = N
     users = len(alive_usersenders(interaction.user.id))
     if c["auto"] and users:
         route = f"🧑 自動 {users}アカウント"
-    elif lanes and not native_blocked(cid):
+    elif lanes and me is not None and not native_blocked(cid):
         route = f"🛰 {lanes}レーン"
-    elif me is not None:
+    elif interaction.guild is not None:
         route = "🪝 webhook"
-        if native_blocked(cid):
+        if me is not None and native_blocked(cid):
             warn += "\n-# 直送は先ほど403だったため webhook から始めます"
     else:
         route = f"↩️ followup（最大{TOKEN_CAPACITY}通）"
@@ -2942,7 +2942,7 @@ async def cmd_permcheck(interaction: discord.Interaction):
 
     ch = await _resolve_mention_channel(interaction)
     user = await _resolve_member(guild, interaction.user)
-    me = await get_bot_member(guild)
+    me = cached_bot_member(guild)
 
     def fmt(label, fn):
         try:
@@ -2958,7 +2958,7 @@ async def cmd_permcheck(interaction: discord.Interaction):
     lines = [
         f"channel: {ch} ({type(ch).__name__}) id={cid}",
         f"user: {user} ({type(user).__name__})",
-        f"bot: {me} ({type(me).__name__})",
+        f"bot(cache): {me} ({type(me).__name__})",
         f"guild.me: {getattr(guild, 'me', None)}",
         f"モード: {'自動' if c['auto'] else '手動'} / ユーザートークン {len(c['usertokens'])}件",
         f"owner一致: {guild.owner_id == getattr(user, 'id', None)}",
@@ -2978,8 +2978,7 @@ async def cmd_permcheck(interaction: discord.Interaction):
     lines.append(f"設置ch数: {len({s['channel_id'] for s in user_seeds(interaction.guild_id, interaction.user.id)})}")
     lines.append(f"総容量: {sum(seed_remaining(s) for s in user_seeds(interaction.guild_id, interaction.user.id))}")
     lines.append(f"実行中: {active_of(interaction.user.id)}")
-    lines.append(f"webhook使用可否: {'可' if getattr(guild, 'me', None) else '不可（外部モード）'}")
-    lines.append(f"webhook保持: {len(_wh_pool.get(cid) or [])}本")
+    lines.append(f"webhook保持: {len(_wh_pool.get(cid) or [])}本 / 不可ch={cid in _wh_dead}")
     lines.append(f"弾倉: {len(stock_live(interaction.user.id))}発")
     lines.append(f"send_message: params方式={_accepts(bot.http.send_message, 'params')} / "
                  f"content方式={_accepts(bot.http.send_message, 'content')}")
