@@ -5,7 +5,7 @@ WIDTH, HEIGHT = 800, 600
 TEXT = "トイ神の集い"
 COLORS = [(220, 30, 30), (30, 60, 200), (255, 255, 255)]
 TEXT_COLORS = [(255, 255, 255), (255, 255, 255), (0, 0, 0)]
-FRAME_DURATION = 100
+FRAME_DURATION = 10
 
 def get_font(size):
     try:
