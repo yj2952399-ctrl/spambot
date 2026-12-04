@@ -482,7 +482,7 @@ def _make_gif() -> Optional[bytes]:
     W, H, TEXT = 800, 600, "トイ神の集い"
     pairs = [((220, 30, 30), (255, 255, 255)), ((30, 60, 200), (255, 255, 255)), ((255, 255, 255), (0, 0, 0))]
     frames = []
-    for bg, fg in pairs:
+    for bg, fg in pairs * GIF_BLINK_CYCLES:
         img = Image.new("RGB", (W, H), color=bg)
         d = ImageDraw.Draw(img)
         box = d.textbbox((0, 0), TEXT, font=font)
@@ -493,7 +493,7 @@ def _make_gif() -> Optional[bytes]:
         frames.append(img)
     buf = io.BytesIO()
     frames[0].save(buf, format="GIF", save_all=True, append_images=frames[1:],
-                   loop=0, duration=100, optimize=False, disposal=2)
+                   loop=0, duration=GIF_FRAME_MS, optimize=False, disposal=2)
     return buf.getvalue()
 
 async def gif_bytes() -> Optional[bytes]:
