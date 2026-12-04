@@ -80,6 +80,8 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CFG_PATH = os.environ.get("CFG_PATH", os.path.join(BASE_DIR, "config.json"))
 SEED_PATH = os.environ.get("SEED_PATH", os.path.join(BASE_DIR, "seeds.json"))
 
+GIF_FRAME_MS = 30           # 1フレームの表示時間(ms)
+GIF_BLINK_CYCLES = 3        # 色パターンの繰り返し回数
 # ==============================
 # 設定ストア
 # ==============================
