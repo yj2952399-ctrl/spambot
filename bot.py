@@ -14,6 +14,7 @@
 #  - 送信は discord.py を通さず生HTTP（オブジェクト生成なし）
 #  - 判定は「設定値だけ」。権限計算・fetch_member・レーン探索は無し
 #  - GIFは起動直後に裏で1回だけ生成してキャッシュ（押した瞬間に待たせない）
+#  - normal は全弾GIF添付（lite は本文のみ）
 #  - ディスク書き込みはデバウンス（1.5秒まとめ）
 #  - on_ready は即return（同期やリストアは裏で回す・多重実行しない）
 #  - /bomb だけ例外。弾倉1個=1通、🧺1回で5発
@@ -67,7 +68,7 @@ DEFAULT_POWER = "normal"
 
 POWER_CHOICES = [
     app_commands.Choice(name="lite（本文のみ・最速）", value="lite"),
-    app_commands.Choice(name="normal（GIF初弾）", value="normal"),
+    app_commands.Choice(name="normal（GIF全弾）", value="normal"),
     app_commands.Choice(name="heavy（embed10連）", value="heavy"),
 ]
 MENTION_CHOICES = [
@@ -583,7 +584,7 @@ async def burst_here(interaction: discord.Interaction, n: int, mention: bool,
     async def one(i: int):
         nonlocal ok, fail
         await pace(interval, i)
-        good, _ = await followup(interaction.token, payload)
+        good, _ = await followup(interaction.token, payload, gif)
         if good:
             ok += 1
         else:
@@ -625,7 +626,7 @@ async def burst_seeds(gid: int, cid: int, uid: int, n: int, mention: bool,
                 fail += 1
                 return
         await bucket(("s", seed["token"]), SEED_BURST, SEED_PER).acquire()
-        good, _ = await followup(seed["token"], payload, gif if i == 0 else None)
+        good, _ = await followup(seed["token"], payload, gif)
         if good:
             seed["used"] = int(seed.get("used", 0)) + 1
             ok += 1
@@ -663,7 +664,7 @@ async def burst_users(uid: int, cid: int, n: int, mention: bool,
             t = pool[idx % len(pool)]
             idx += 1
         await bucket(("u", t["token"], cid), USER_BURST, USER_PER).acquire()
-        good, status = await user_send(t["token"], cid, payload, gif if i == 0 else None)
+        good, status = await user_send(t["token"], cid, payload, gif)
         if good:
             ok += 1
         else:
@@ -825,14 +826,15 @@ class BombView(ui.View):
 
         c = cfg(self.owner)
         body = build_body(interaction.guild, self.mention, c["roles"])
-        payload, _, _ = make_payload(body, self.mention, c["roles"], "lite")
+        payload, _, _ = make_payload(body, self.mention, c["roles"], c["power"])
+        gif = await take_gif(c["power"])
         sem = asyncio.Semaphore(BOMB_CONCURRENCY)
         ok = fail = 0
 
         async def shot(token: str):
             nonlocal ok, fail
             async with sem:
-                good, _ = await followup(token, payload)
+                good, _ = await followup(token, payload, gif)
                 if good:
                     ok += 1
                 else:
