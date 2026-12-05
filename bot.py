@@ -20,6 +20,19 @@
 #  - /bomb だけ例外。弾倉1個=1通、🧺1回で3発、🚀は全弾を一斉発射
 #  - Viewは全部 add_view で永続化（再起動してもボタンが死なない）
 #
+# 【修正】ユーザートークン経路を seed 自動化から分離
+#  - cfg["auto"] による経路の自動切替を廃止（/spam・/spamall は seed 専用）
+#  - /tokenspam を新設。ユーザートークンだけで送るので seed 設置は不要
+#    → 送信先は複数指定（#・ID・名前）。未指定なら全チャンネル
+#
+# 【修正】/tokenspam を完全自動化
+#  - 開始ボタン1回で、計画した合計通数を最後まで自動で撃ち切る（連打不要）
+#  - 合計送信数は 1〜500 で指定（上限 MAX_TOTAL）。チャンネルへは均等割り
+#  - ランダムメンションは 0＝使わない / 1〜10 で人数指定。0以外なら本文先頭に
+#    毎回ランダムなユーザーメンションを人数分付ける
+#  - 停止ボタン（🛑）でいつでも中断。進捗はパネルを2秒ごとに書き換え
+#  - 送信はワーカー40本＋トークン×チャンネルのバケットで律速（429は待つ）
+#
 # 【修正】/bomb の全弾発射
 #  - 並列数（30コルーチン同時）は変更なし
 #  - ただしソケットは使い回す（limit_per_host=8）。
@@ -39,6 +52,7 @@ import io
 import json
 import os
 import random
+import re
 import socket
 import threading
 import time
@@ -74,6 +88,12 @@ STOCK_MAX = 30              # 弾倉上限（= 1回の🚀で撃ち切る最大�
 STOCK_TTL = 13 * 60
 BOMB_CONCURRENCY = 30       # 同時に走るコルーチン数（変更なし）
 
+# /tokenspam
+MAX_TOTAL = 500             # 1回の実行で撃てる合計通数（上限）
+MENTION_MAX = 10            # ランダムメンションの最大人数
+TOKEN_CONCURRENCY = 40      # 同時送信ワーカー数（バケットで結局待たされる）
+MEMBER_CACHE_TTL = 600      # ランダムメンション用のメンバー一覧キャッシュ
+
 # ソケットは絞って使い回す（張りすぎると Broken pipe で全滅する）
 SOCK_LIMIT = 32             # 全体の同時接続上限
 SOCK_PER_HOST = 8           # discord.com への同時接続上限（ここが本数）
@@ -97,6 +117,7 @@ SEED_BURST, SEED_PER = 5.0, 5.0
 RETRY_MAX = 6
 DEFAULT_COUNT = MAX_PER_PRESS
 DEFAULT_POWER = "normal"
+DEFAULT_TOTAL = 60
 
 POWER_CHOICES = [
     app_commands.Choice(name="lite（本文のみ・最速）", value="lite"),
@@ -123,7 +144,6 @@ def _blank() -> dict:
         "power": DEFAULT_POWER,
         "interval": 0.0,
         "mention": True,
-        "auto": False,
         "usertokens": [],
         "roles": [],
         "ignore": [],
@@ -348,6 +368,80 @@ def stock_prune():
             STOCK[key] = live
         else:
             STOCK.pop(key, None)
+
+# ==============================
+# /tokenspam の計画（パネルごとに保持）と実行中タスク
+# ==============================
+TOKEN_PLANS: dict[tuple, dict] = {}
+TOKEN_RUNS: dict[tuple, asyncio.Task] = {}
+
+def token_plan_set(key: tuple, targets: list[int], count: int, mentions: int):
+    # 増えすぎたら丸ごと捨てる（失われたパネルは「全ch・既定数」にフォールバック）
+    if len(TOKEN_PLANS) > 200:
+        TOKEN_PLANS.clear()
+    TOKEN_PLANS[key] = {"targets": targets, "count": count, "mentions": mentions}
+
+def resolve_channels(guild, raw: str) -> tuple[list[int], list[str]]:
+    """`<#id>` / `id` / `#name` / `name` をカンマ・空白区切りで受ける。"""
+    by_name = {ch.name.lower(): ch for ch in guild.text_channels}
+    out: list[int] = []
+    unknown: list[str] = []
+    seen: set[int] = set()
+    for part in re.split(r"[,\s、]+", raw.strip()):
+        if not part:
+            continue
+        ch = None
+        m = re.search(r"<#(\d+)>", part)
+        if m:
+            ch = guild.get_channel(int(m.group(1)))
+        elif part.isdigit():
+            ch = guild.get_channel(int(part))
+        else:
+            ch = by_name.get(part.lstrip("#").lower())
+        if ch is None or not isinstance(ch, (discord.TextChannel, discord.Thread)):
+            unknown.append(part)
+            continue
+        if ch.id in seen:
+            continue
+        seen.add(ch.id)
+        out.append(ch.id)
+    return out, unknown
+
+# ==============================
+# ランダムメンション用のメンバー収集
+# ==============================
+_MEMBER_CACHE: dict[int, tuple[float, list[int]]] = {}
+
+async def member_pool(guild) -> list[int]:
+    """メンション候補。キャッシュ → ギルドのキャッシュ → REST の順で拾う。"""
+    gid = guild.id
+    hit = _MEMBER_CACHE.get(gid)
+    if hit and time.time() - hit[0] < MEMBER_CACHE_TTL:
+        return hit[1]
+
+    ids = [m.id for m in getattr(guild, "members", []) if not m.bot]
+    if len(ids) < 30 and BOT_TOKEN:
+        try:
+            async with http().get(
+                f"{API}/guilds/{gid}/members",
+                params={"limit": 1000},
+                headers={"Authorization": f"Bot {BOT_TOKEN}"},
+                timeout=aiohttp.ClientTimeout(total=10),
+            ) as r:
+                if r.status == 200:
+                    data = await r.json()
+                    ids = [int(m["user"]["id"]) for m in data if not m["user"].get("bot")]
+        except Exception as e:
+            print(f"[member] 取得失敗: {type(e).__name__}: {e}")
+    if ids:
+        _MEMBER_CACHE[gid] = (time.time(), ids)
+    return ids
+
+def mention_prefix(pool: list[int], k: int) -> str:
+    if k <= 0 or not pool:
+        return ""
+    picks = random.sample(pool, min(k, len(pool)))
+    return " ".join(f"<@{u}>" for u in picks) + "\n"
 
 # ==============================
 # バケット
@@ -789,7 +883,7 @@ async def burst_seeds(gid: int, cid: int, uid: int, n: int, mention: bool,
     return ok, fail
 
 # ==============================
-# 送信: ユーザートークン
+# 送信: ユーザートークン（単一チャンネル・互換ヘルパ）
 # ==============================
 def alive_users(uid: int) -> list[dict]:
     return [t for t in cfg(uid)["usertokens"] if t.get("ok", True)]
@@ -826,12 +920,10 @@ async def burst_users(uid: int, cid: int, n: int, mention: bool,
     return ok, fail
 
 # ==============================
-# 共通: チャンネルへ n 通
+# 共通: チャンネルへ n 通（seed 専用）
 # ==============================
 async def send_to(uid: int, gid: Optional[int], cid: int, n: int,
                   mention: bool, roles: list[int], power: str, interval: float):
-    if cfg(uid)["auto"] and alive_users(uid):
-        return await burst_users(uid, cid, n, mention, roles, power, interval)
     return await burst_seeds(gid, cid, uid, n, mention, roles, power, interval)
 
 def sendable(guild, member, uid: int) -> list:
@@ -904,14 +996,11 @@ class SpamAllView(ui.View):
         n = want_count(owner)
         targets: list[tuple[int, str]] = []
 
-        if c["auto"] and alive_users(owner):
-            targets = [(ch.id, ch.name) for ch in sendable(interaction.guild, interaction.user, owner)]
-        else:
-            seen = set()
-            for s in user_seeds(gid, owner):
-                if remaining(s) > 0 and s["channel_id"] not in seen:
-                    seen.add(s["channel_id"])
-                    targets.append((s["channel_id"], s["channel_name"]))
+        seen = set()
+        for s in user_seeds(gid, owner):
+            if remaining(s) > 0 and s["channel_id"] not in seen:
+                seen.add(s["channel_id"])
+                targets.append((s["channel_id"], s["channel_name"]))
         if not targets:
             await reply(interaction, "## ❌ **対象がありません。**\n`/seed` で設置してください。")
             return
@@ -933,6 +1022,197 @@ class SpamAllView(ui.View):
         await reply(interaction,
                     f"# 💥 **{len(targets)}ch に {n}通ずつ**\n✅ {ok} / ❌ {fail}\n"
                     + "\n".join(lines[:30]))
+
+# ==============================
+# View: /tokenspam（開始で全自動）
+# ==============================
+class TokenSpamView(ui.View):
+    def __init__(self, owner: int, mention: bool):
+        super().__init__(timeout=None)
+        self.owner = owner
+        self.mention = mention
+        flag = 1 if mention else 0
+        b1 = ui.Button(label="開始", style=discord.ButtonStyle.danger, emoji="🚀",
+                       custom_id=f"tokenspam:go:{flag}")
+        b1.callback = self.go
+        b2 = ui.Button(label="停止", style=discord.ButtonStyle.secondary, emoji="🛑",
+                       custom_id=f"tokenspam:stop:{flag}")
+        b2.callback = self.stop
+        self.add_item(b1)
+        self.add_item(b2)
+
+    async def _guard(self, interaction) -> Optional[int]:
+        owner = panel_owner(interaction, self.owner)
+        if not owner_ok(interaction, owner):
+            await reply(interaction, "## ❌ **このパネルは実行者専用です。**")
+            return None
+        if interaction.guild is None:
+            await reply(interaction, "## ❌ **サーバー内で実行してください。**")
+            return None
+        return owner or interaction.user.id
+
+    async def go(self, interaction: discord.Interaction):
+        owner = await self._guard(interaction)
+        if owner is None:
+            return
+        try:
+            await interaction.response.defer(ephemeral=True)   # 最初にACK
+        except Exception:
+            return
+
+        key = (owner, interaction.channel_id)
+        running = TOKEN_RUNS.get(key)
+        if running is not None and not running.done():
+            await update(interaction, "## ⚠️ **すでに送信中です**\n-# 🛑 で停止できます。")
+            return
+
+        plan = TOKEN_PLANS.get(key)
+        if not plan:
+            # 再起動などで計画が消えていたら「全ch・既定数」で組み直す
+            targets = [ch.id for ch in sendable(interaction.guild, interaction.user, owner)]
+            plan = {
+                "targets": targets,
+                "count": min(MAX_TOTAL, len(targets) * want_count(owner)),
+                "mentions": 0,
+            }
+        if not plan["targets"]:
+            await update(interaction, "## ❌ **送信先がありません。**")
+            return
+        if not alive_users(owner):
+            await update(interaction, "## ❌ **有効なユーザートークンがありません。**")
+            return
+
+        TOKEN_RUNS[key] = asyncio.create_task(self.run(interaction, owner, key, plan))
+
+    async def stop(self, interaction: discord.Interaction):
+        owner = await self._guard(interaction)
+        if owner is None:
+            return
+        key = (owner, interaction.channel_id)
+        running = TOKEN_RUNS.get(key)
+        if running is None or running.done():
+            try:
+                await interaction.response.send_message("## ℹ️ **送信中ではありません。**", ephemeral=True)
+            except Exception:
+                pass
+            return
+        try:
+            await interaction.response.defer(ephemeral=True)
+        except Exception:
+            return
+        running.cancel()
+        await update(interaction, "🛑 **停止しました**")
+
+    async def run(self, interaction: discord.Interaction, owner: int, key: tuple, plan: dict):
+        c = cfg(owner)
+        targets = list(plan["targets"])
+        total = max(1, min(MAX_TOTAL, int(plan["count"])))
+        k = max(0, min(MENTION_MAX, int(plan["mentions"])))
+        tokens = alive_users(owner)
+        if not tokens:
+            TOKEN_RUNS.pop(key, None)
+            await update(interaction, "## ❌ **有効なユーザートークンがありません。**")
+            return
+
+        # チャンネルへ均等割り（端数は先頭のchへ）
+        base, rem = divmod(total, len(targets))
+        per = {cid: base + (1 if i < rem else 0) for i, cid in enumerate(targets)}
+        jobs: list[int] = []
+        while len(jobs) < total:
+            for cid in targets:
+                if per[cid] > 0:
+                    per[cid] -= 1
+                    jobs.append(cid)
+
+        pool_members = await member_pool(interaction.guild) if k else []
+        body = build_body(interaction.guild, self.mention, c["roles"])
+        embeds = build_embeds() if c["power"] == "heavy" else None
+        gif = await take_gif(c["power"])
+
+        stats = {"ok": 0, "fail": 0, "done": 0}
+        bad: dict[int, int] = {}
+        stop_ev = asyncio.Event()
+        queue: asyncio.Queue = asyncio.Queue()
+        for cid in jobs:
+            queue.put_nowait(cid)
+
+        idx = 0
+        lock = asyncio.Lock()
+
+        async def progress():
+            while True:
+                try:
+                    await asyncio.wait_for(stop_ev.wait(), timeout=PROGRESS_EVERY)
+                    return
+                except asyncio.TimeoutError:
+                    pass
+                try:
+                    await interaction.edit_original_response(
+                        content=f"# 🚀 **送信中…** {stats['done']}/{total}\n"
+                                f"🏠 {len(targets)}ch / 🎲 メンション {k}\n"
+                                f"✅ {stats['ok']} / ❌ {stats['fail']}")
+                except Exception:
+                    pass
+
+        async def worker():
+            while True:
+                try:
+                    cid = queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    return
+                async with lock:
+                    t = tokens[idx % len(tokens)]
+                    idx += 1
+
+                content = body
+                if k:
+                    content = mention_prefix(pool_members, k) + body
+                am = discord.AllowedMentions(everyone=self.mention,
+                                             roles=bool(c["roles"]),
+                                             users=bool(k))
+                payload = {"content": content, "allowed_mentions": am.to_dict()}
+                if embeds:
+                    payload["embeds"] = [e.to_dict() for e in embeds]
+
+                await bucket(("u", t["token"], cid), USER_BURST, USER_PER).acquire()
+                good, status = await user_send(t["token"], cid, payload, gif)
+                if good:
+                    stats["ok"] += 1
+                else:
+                    if status in (401, 403):
+                        t["ok"] = False
+                    stats["fail"] += 1
+                    bad[cid] = bad.get(cid, 0) + 1
+                stats["done"] += 1
+
+        print(f"[tokenspam] owner={owner} {len(targets)}ch 合計{total}通 メンション{k}")
+        prog = asyncio.create_task(progress())
+        workers = [asyncio.create_task(worker()) for _ in range(min(TOKEN_CONCURRENCY, total))]
+        cancelled = False
+        try:
+            await asyncio.gather(*workers)
+        except asyncio.CancelledError:
+            cancelled = True
+            for w in workers:
+                w.cancel()
+            await asyncio.gather(*workers, return_exceptions=True)
+        finally:
+            stop_ev.set()
+            try:
+                await prog
+            except Exception:
+                pass
+            TOKEN_RUNS.pop(key, None)
+            save_cfg()
+
+        head = (f"# {'🛑 中断' if cancelled else '🚀 完了'} **{stats['done']}/{total}通**\n"
+                f"🏠 {len(targets)}ch / 🎲 メンション {k}\n"
+                f"✅ {stats['ok']} / ❌ {stats['fail']}")
+        if bad:
+            worst = sorted(bad.items(), key=lambda x: -x[1])[:10]
+            head += "\n" + "\n".join(f"・<#{cid}>: {cnt}ng" for cid, cnt in worst)
+        print(f"[tokenspam] done ok={stats['ok']} ng={stats['fail']} cancelled={cancelled}")
+        await update(interaction, head)
 
 # ==============================
 # View: /bomb
@@ -1158,9 +1438,9 @@ def mention_of(interaction: discord.Interaction, arg: Optional[str]) -> bool:
     return bool(cfg(interaction.user.id)["mention"])
 
 # ==============================
-# /spam
+# /spam（seed 専用）
 # ==============================
-@tree.command(name="spam", description="このチャンネルに送信（1回6通・ボタン連打で増やせる）")
+@tree.command(name="spam", description="このチャンネルに送信（seed専用・1回6通・ボタン連打で増やせる）")
 @app_commands.allowed_installs(guilds=True, users=True)
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 @app_commands.describe(everyone="@everyone の扱い（未指定＝自分の設定）")
@@ -1174,12 +1454,12 @@ async def cmd_spam(interaction: discord.Interaction, everyone: Optional[str] = N
 
     mention = mention_of(interaction, everyone)
     c = cfg(interaction.user.id)
-    route = "🧑 ユーザートークン" if (c["auto"] and alive_users(interaction.user.id)) else "↩️ followup"
     await panel(
         interaction,
         f"🤓 **ボタンで送信**（1回 {want_count(interaction.user.id)}通・連打可）\n"
         f"📋 @everyone: {'つける' if mention else 'つけない'}\n"
-        f"🔥 火力: {c['power']} / 🚚 経路: {route}",
+        f"🔥 火力: {c['power']}\n"
+        f"-# 経路: 🛰 seed（ユーザートークンで全chに送るなら `/tokenspam`）",
         SpamView(interaction.user.id, mention),
     )
 
@@ -1270,9 +1550,9 @@ async def cmd_seedclear(interaction: discord.Interaction):
     await interaction.response.send_message(f"# ✅ **{before - len(lst)}本 解除**", ephemeral=True)
 
 # ==============================
-# /spamall
+# /spamall（seed 専用）
 # ==============================
-@tree.command(name="spamall", description="設置済み全chに一括送信（1回6通/ch）")
+@tree.command(name="spamall", description="設置済み全chに一括送信（seed専用・1回6通/ch）")
 @app_commands.allowed_installs(guilds=True, users=True)
 @app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
 @app_commands.describe(everyone="@everyone の扱い（未指定＝自分の設定）")
@@ -1289,40 +1569,90 @@ async def cmd_spamall(interaction: discord.Interaction, everyone: Optional[str] 
     seeds = user_seeds(interaction.guild_id, interaction.user.id)
     by = {s["channel_id"] for s in seeds if remaining(s) > 0}
     cap = sum(remaining(s) for s in seeds)
-    auto = bool(c["auto"]) and bool(alive_users(interaction.user.id))
 
     head = (
         f"💥 **一括送信**（1回 {n}通/ch・連打可）\n"
         f"📋 @everyone: {'つける' if mention else 'つけない'}\n"
-        f"🚚 経路: {'🧑 ユーザートークン' if auto else '🛰 seed'}\n"
+        f"🚚 経路: 🛰 seed\n"
         f"🔋 容量 {cap}通 / 設置 {len(by)}ch"
     )
-    if not auto and not by:
-        head += "\n## ⚠️ **設置なし。`/seed` が必要です。**"
+    if not by:
+        head += "\n## ⚠️ **設置なし。`/seed` が必要です。**\n-# ユーザートークンなら `/tokenspam`（seed不要）"
 
     await panel(interaction, head, SpamAllView(interaction.user.id, mention))
 
 # ==============================
-# /setauto
+# /tokenspam（ユーザートークン専用・seed不要・開始で全自動）
 # ==============================
-@tree.command(name="setauto", description="ユーザートークン自動送信のON/OFF")
+@tree.command(name="tokenspam",
+              description="ユーザートークンで一斉送信（複数ch指定可・空＝全ch・開始で自動連射）")
 @app_commands.allowed_installs(guilds=True, users=True)
-@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
-@app_commands.choices(mode=[
-    app_commands.Choice(name="自動（ユーザートークン）", value="on"),
-    app_commands.Choice(name="手動（seed + 🧬）", value="off"),
-])
-async def cmd_setauto(interaction: discord.Interaction, mode: str):
-    c = cfg(interaction.user.id)
-    on = mode == "on"
-    if on and not c["usertokens"]:
-        await interaction.response.send_message(
-            "## ❌ **ユーザートークン未登録**\n`/addusertoken` で登録してください。", ephemeral=True)
+@app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
+@app_commands.describe(
+    channels="送信先（#メンション / ID / 名前をカンマ・空白区切りで複数可。空＝全チャンネル）",
+    count=f"合計送信数（1〜{MAX_TOTAL}）。送信先へ均等に割り振る",
+    mentions=f"ランダムメンション数（0＝使わない / 1〜{MENTION_MAX}）",
+    everyone="@everyone の扱い（未指定＝自分の設定）")
+@app_commands.choices(everyone=MENTION_CHOICES)
+async def cmd_tokenspam(interaction: discord.Interaction, channels: Optional[str] = None,
+                        count: int = DEFAULT_TOTAL, mentions: int = 0,
+                        everyone: Optional[str] = None):
+    try:
+        await interaction.response.defer(ephemeral=True)
+    except Exception:
         return
-    c["auto"] = on
-    save_cfg()
-    await interaction.response.send_message(
-        f"# ✅ **自動モード {'ON' if on else 'OFF'}**", ephemeral=True)
+
+    if interaction.guild is None:
+        await reply(interaction, "## ❌ **サーバー内で実行してください。**")
+        return
+
+    owner = interaction.user.id
+    c = cfg(owner)
+    if not c["usertokens"]:
+        await reply(interaction, "## ❌ **ユーザートークン未登録**\n"
+                                 "`/addusertoken` で登録してください。")
+        return
+    if not alive_users(owner):
+        await reply(interaction, "## ❌ **有効なトークンが0件**\n"
+                                 "`/myusertokens` で確認し、`/addusertoken` で登録し直してください。")
+        return
+
+    count = max(1, min(MAX_TOTAL, int(count)))
+    mentions = max(0, min(MENTION_MAX, int(mentions)))
+    mention = mention_of(interaction, everyone)
+    explicit = bool(channels and channels.strip())
+    unknown: list[str] = []
+
+    if explicit:
+        targets, unknown = resolve_channels(interaction.guild, channels)
+        if not targets:
+            await reply(interaction, f"## ❌ **チャンネルが読めません**\n`{channels}`")
+            return
+    else:
+        targets = [ch.id for ch in sendable(interaction.guild, interaction.user, owner)]
+        if not targets:
+            await reply(interaction, "## ❌ **送信先がありません。**")
+            return
+
+    token_plan_set((owner, interaction.channel_id), targets, count, mentions)
+
+    per = count // len(targets)
+    shown = ", ".join(f"<#{cid}>" for cid in targets[:15])
+    if len(targets) > 15:
+        shown += f" ほか{len(targets) - 15}ch"
+
+    head = (
+        f"🚀 **ユーザートークン一斉送信**（開始で全自動）\n"
+        f"📋 @everyone: {'つける' if mention else 'つけない'}\n"
+        f"🎲 ランダムメンション: {mentions}人{'（なし）' if not mentions else ''}\n"
+        f"🧑 トークン {len(alive_users(owner))}件 / 🏠 送信先 {len(targets)}ch"
+        f"{'（全ch）' if not explicit else ''}\n"
+        f"📮 合計 **{count}通**（1ch約{per}通・上限{MAX_TOTAL}）\n"
+        f"-# {shown}"
+    )
+    if unknown:
+        head += f"\n-# ⚠️ 読めない指定: {', '.join(unknown[:5])}"
+    await panel(interaction, head, TokenSpamView(owner, mention))
 
 # ==============================
 # ユーザートークン
@@ -1355,7 +1685,7 @@ async def cmd_addusertoken(interaction: discord.Interaction, token: str, label: 
     save_cfg()
     await reply(interaction,
                 f"# ✅ **登録: {label}**\n👤 {me.get('username')}\n"
-                f"🧑 {len(c['usertokens'])}件\n-# 使うには `/setauto on`")
+                f"🧑 {len(c['usertokens'])}件\n-# 使うには `/tokenspam`")
 
 @tree.command(name="delusertoken", description="ユーザートークンを削除")
 @app_commands.allowed_installs(guilds=True, users=True)
@@ -1367,8 +1697,6 @@ async def cmd_delusertoken(interaction: discord.Interaction, number: int):
         await interaction.response.send_message(f"# ❌ **1〜{len(c['usertokens'])}**", ephemeral=True)
         return
     item = c["usertokens"].pop(number - 1)
-    if not c["usertokens"]:
-        c["auto"] = False
     save_cfg()
     await interaction.response.send_message(
         f"# ✅ **削除: {item.get('label')}**\n残り {len(c['usertokens'])}件", ephemeral=True)
@@ -1402,7 +1730,7 @@ async def cmd_setcount(interaction: discord.Interaction, count: int):
     save_cfg()
     await interaction.response.send_message(f"# ✅ **{count}通/ボタン**", ephemeral=True)
 
-@tree.command(name="setinterval", description="送信間隔（0 = 最速）")
+@tree.command(name="setinterval", description="送信間隔（0 = 最速・seed/spam用）")
 @app_commands.allowed_installs(guilds=True, users=True)
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 @app_commands.describe(interval="秒。0で最速")
@@ -1492,7 +1820,7 @@ async def cmd_myroles(interaction: discord.Interaction):
 async def cmd_myconfig(interaction: discord.Interaction):
     c = cfg(interaction.user.id)
     await interaction.response.send_message(
-        f"# ⚙️ 設定\nモード: **{'自動' if c['auto'] else '手動(seed)'}**\n"
+        f"# ⚙️ 設定\n"
         f"火力: **{c['power']}** / 回数: **{c['count']}** / 間隔: **{c['interval']}秒**\n"
         f"@everyone: **{'つける' if c['mention'] else 'つけない'}**\n"
         f"🧑 ユーザー: **{len(c['usertokens'])}件** / 🎯 ロール: **{len(c['roles'])}件**\n"
@@ -1522,7 +1850,7 @@ async def on_ready():
     APP_ID = bot.application_id
     print(f"[ready] {bot.user} / app={APP_ID}")
     for m in (True, False):
-        for v in (BombView(0, m), SpamView(0, m), SpamAllView(0, m)):
+        for v in (BombView(0, m), SpamView(0, m), SpamAllView(0, m), TokenSpamView(0, m)):
             try:
                 bot.add_view(v)
             except Exception as e:
