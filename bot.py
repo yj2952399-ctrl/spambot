@@ -20,14 +20,14 @@
 #  - /bomb だけ例外。弾倉1個=1通、🧺1回で3発、🚀は全弾を一斉発射
 #  - Viewは全部 add_view で永続化（再起動してもボタンが死なない）
 #
-# 【修正】/bomb の全弾発射（7003250 の挙動に戻す）
+# 【修正】/bomb の全弾発射
 #  - 並列数は変更なし（BOMB_CONCURRENCY=30 の一斉発射のまま）
-#  - cf8fa2e で入った「全弾GIF添付」を既定OFFに戻した（BOMB_ATTACH）
-#    30発 × 数百KBのアップロードは 20秒では終わらない。lite なら一瞬で通る
-#  - 70008c1 の「全体20秒で gather を丸ごとキャンセル」を廃止
+#  - 全弾GIF添付は既定OFF（BOMB_ATTACH）。lite ペイロードで軽く撃つ
+#  - 全体タイムアウトで gather を丸ごとキャンセルするのをやめた
 #    （キャンセルで ok/fail が 0/0 になり、弾が消えていた）
-#  - 1発ごとの個別タイムアウトなので、結果は必ずカウントされる
-#  - 429 は retry_after を守って再送（回数は潤沢）
+#  - 1試行の待ち時間を 90 秒にした。30発同時だと Discord のバケットに
+#    並ばされて 30 番目は約30秒待つので、20秒だと構造的に必ず全滅する
+#  - 打ち切りは回数ではなく締切(deadline)で行う（列に並び切れる長さを確保）
 #  - 発射中は元メッセージを2秒ごとに編集して進捗表示（followup枠を消費しない）
 #  - 失効以外で失敗した弾は弾倉へ戻す（弾を失わない）
 # ============================================================
@@ -72,11 +72,11 @@ STOCK_TTL = 13 * 60
 BOMB_CONCURRENCY = 30       # 瞬間火力（変更なし）
 
 # /bomb の1発
-BOMB_ATTACH = False         # True にすると全弾GIF添付（重い・遅い／既定は通っていた頃の lite）
-SHOT_TIMEOUT = 20.0         # 1回の試行のタイムアウト
-SHOT_RETRIES = 8            # 1発あたりの試行回数（429で諦めない）
-SHOT_BUDGET = SHOT_TIMEOUT * (SHOT_RETRIES + 1) + 10   # 1発の絶対上限（保険）
-SHOT_JITTER = 0.15          # 同時突入を散らす最大遅延(秒)。並列数は変えない
+BOMB_ATTACH = False         # True にすると全弾GIF添付（重い／既定は lite）
+SHOT_TIMEOUT = 90.0         # 1回の試行のタイムアウト。Discordの順番待ちを含み切れる長さ
+SHOT_DEADLINE = 150.0       # 1発の絶対上限（締切）
+SHOT_RETRIES = 20           # 429で並び直す回数（締切が先に来たら打ち切り）
+SHOT_JITTER = 0.3           # 同時突入を散らす最大遅延(秒)。並列数は変えない
 PROGRESS_EVERY = 2.0        # 進捗編集の間隔
 
 GIF_FRAME_MS = 30           # 1フレームの表示時間(ms)。小さいほど速い
@@ -384,7 +384,7 @@ def http() -> aiohttp.ClientSession:
     global _session
     if _session is None or _session.closed:
         conn = aiohttp.TCPConnector(limit=0, ttl_dns_cache=300)
-        _session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60), connector=conn)
+        _session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=120), connector=conn)
     return _session
 
 def wh_url(token: str) -> str:
@@ -411,12 +411,16 @@ def _retry_after(r, body: dict) -> float:
         return 1.0
 
 async def _post(url: str, payload: dict, headers=None, gif: Optional[bytes] = None,
-                timeout: float = 20.0, retries: int = RETRY_MAX):
+                timeout: float = 20.0, retries: int = RETRY_MAX,
+                deadline: Optional[float] = None):
     """(成功, status)。429/5xxは待って再送、401/403/404/4xxは即諦め。
 
     timeout は「1回の試行」に対してだけ効かせる。
+    deadline（time.monotonic()基準）を渡すと、それを過ぎたら諦める。
     """
     for i in range(max(1, retries)):
+        if deadline is not None and time.monotonic() >= deadline:
+            return False, 0
         wait = 0.2 * (i + 1)
         try:
             ct = aiohttp.ClientTimeout(total=timeout)
@@ -429,26 +433,26 @@ async def _post(url: str, payload: dict, headers=None, gif: Optional[bytes] = No
                     if status < 300:
                         return True, status
                     if status == 429:
-                        wait = _retry_after(r, await _json(r)) + random.uniform(0, 0.3)
+                        wait = _retry_after(r, await _json(r)) + random.uniform(0, 1.0)
                     elif status in (401, 403, 404):
                         return False, status
                     elif status < 500:
                         return False, status
                     else:
-                        wait = min(5.0, 0.5 * (i + 1)) + random.uniform(0, 0.3)
+                        wait = min(8.0, 0.5 * (i + 1)) + random.uniform(0, 0.5)
             else:
                 async with http().post(url, json=payload, headers=headers, timeout=ct) as r:
                     status = r.status
                     if status < 300:
                         return True, status
                     if status == 429:
-                        wait = _retry_after(r, await _json(r)) + random.uniform(0, 0.3)
+                        wait = _retry_after(r, await _json(r)) + random.uniform(0, 1.0)
                     elif status in (401, 403, 404):
                         return False, status
                     elif status < 500:
                         return False, status
                     else:
-                        wait = min(5.0, 0.5 * (i + 1)) + random.uniform(0, 0.3)
+                        wait = min(8.0, 0.5 * (i + 1)) + random.uniform(0, 0.5)
         except asyncio.CancelledError:
             raise
         except asyncio.TimeoutError:
@@ -460,8 +464,10 @@ async def _post(url: str, payload: dict, headers=None, gif: Optional[bytes] = No
     return False, 0
 
 async def followup(token: str, payload: dict, gif: Optional[bytes] = None,
-                   timeout: float = 20.0, retries: int = RETRY_MAX):
-    return await _post(wh_url(token), payload, gif=gif, timeout=timeout, retries=retries)
+                   timeout: float = 20.0, retries: int = RETRY_MAX,
+                   deadline: Optional[float] = None):
+    return await _post(wh_url(token), payload, gif=gif, timeout=timeout,
+                       retries=retries, deadline=deadline)
 
 async def user_send(utoken: str, cid: int, payload: dict, gif: Optional[bytes] = None,
                     timeout: float = 20.0, retries: int = RETRY_MAX):
@@ -949,7 +955,7 @@ class BombView(ui.View):
             return
 
         total = len(items)
-        # 既定は lite（添付なし）。BOMB_ATTACH=True のときだけ GIF を全弾に付ける
+        # 既定は lite（添付なし）。BOMB_ATTACH=True のときだけ GIF を付ける
         power = c["power"] if BOMB_ATTACH else "lite"
         gif = await take_gif(power)
         body = build_body(interaction.guild, self.mention, c["roles"])
@@ -967,11 +973,13 @@ class BombView(ui.View):
             status = 0
             async with sem:
                 await asyncio.sleep(random.uniform(0, SHOT_JITTER))
+                deadline = time.monotonic() + SHOT_DEADLINE
                 try:
                     good, status = await asyncio.wait_for(
                         followup(token, payload, gif,
-                                 timeout=SHOT_TIMEOUT, retries=SHOT_RETRIES),
-                        timeout=SHOT_BUDGET,
+                                 timeout=SHOT_TIMEOUT, retries=SHOT_RETRIES,
+                                 deadline=deadline),
+                        timeout=SHOT_DEADLINE + 10,
                     )
                 except asyncio.TimeoutError:
                     good, status = False, 0
@@ -1511,6 +1519,6 @@ while True:
     except KeyboardInterrupt:
         break
     except Exception as e:
-        print(f"[main] 停止: {type(e).__name__}: {e}")
+        print(f"Exception: {type(e).__name__}: {e}")
     reset_runtime()
     time.sleep(3)
