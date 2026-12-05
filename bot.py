@@ -57,7 +57,7 @@ BOT_TOKEN = os.environ.get("BOT_TOKEN")
 
 RAID_HEADER = "# raid by TOISHIN!!!!!!!!"
 SERVER_NAME = "トイ神の集い"
-DESCRIPTION = "Orangestarは神！！！！今すぐOrangestarの曲を聴いて君も蜜柑星人になろう🍊https://youtube.com/@orangestar?s=i&si=WfcQEqBYvcgqC7PT"
+DESCRIPTION = "Orangestarは神！！！！今すぐOrangestarの曲を聴いて君も蜜柑星人になろう🍊https://youtube.com/@orangestaras?si=4hTpCZZX5vrfMeTi"
 INVITE = "https://discord.gg/EWJCrsGVbg"
 
 MAX_PER_PRESS = 6           # 1ボタンあたりの上限（1通目は interaction.response）
