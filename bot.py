@@ -61,6 +61,9 @@ STOCK_TTL = 13 * 60
 BOMB_CONCURRENCY = 30       # 瞬間火力。トークンは🧺ごとに別なので429にならない
 BOMB_TIMEOUT = 20.0         # 応答が必ず返るようにする保険
 
+GIF_FRAME_MS = 30           # 1フレームの表示時間(ms)。小さいほど速い
+GIF_BLINK_CYCLES = 3        # 色パターンの繰り返し回数
+
 USER_BURST, USER_PER = 5.0, 5.0
 SEED_BURST, SEED_PER = 5.0, 5.0
 
@@ -842,10 +845,6 @@ class BombView(ui.View):
             return None
         return owner
 
-    @ui.button  # 使わないが型補完用に残しても可
-    async def _noop(self):
-        pass
-
     async def stock(self, interaction: discord.Interaction):
         owner = await self._guard(interaction)
         if owner is None:
@@ -927,11 +926,10 @@ class BombView(ui.View):
 # View: /seed（🧬）
 # ==============================
 class BreedView(ui.View):
-    def __init__(self, owner: int, cid: int):
+    def __init__(self, owner: int):
         super().__init__(timeout=None)
         self.owner = owner
-        self.cid = cid
-        b = ui.Button(label="+5通", style=discord.ButtonStyle.success, emoji="🧬",
+        b = ui.Button(label=f"+{TOKEN_CAPACITY}通", style=discord.ButtonStyle.success, emoji="🧬",
                       custom_id="breed:go")
         b.callback = self.breed
         self.add_item(b)
@@ -942,7 +940,8 @@ class BreedView(ui.View):
             await reply(interaction, "## ❌ **このボタンは実行者専用です。**")
             return
         gid = interaction.guild_id
-        if gid is None:
+        cid = interaction.channel_id
+        if gid is None or cid is None:
             return
         try:
             await interaction.response.defer(ephemeral=True)
@@ -951,15 +950,15 @@ class BreedView(ui.View):
 
         gc_seeds(gid)
         mine = [s for s in (SEEDS.get(gid) or [])
-                if s["user_id"] == owner and s["channel_id"] == self.cid]
+                if s["user_id"] == owner and s["channel_id"] == cid]
         if len(mine) >= MAX_SEEDS_PER_CHANNEL:
             await reply(interaction, f"## ⚠️ **上限 {MAX_SEEDS_PER_CHANNEL}本**\n-# `/seedclear` で解除。")
             return
 
-        name = getattr(interaction.channel, "name", None) or str(self.cid)
-        add_seed(gid, self.cid, owner, interaction.token, name)
+        name = getattr(interaction.channel, "name", None) or str(cid)
+        add_seed(gid, cid, owner, interaction.token, name)
         total = sum(remaining(s) for s in (SEEDS.get(gid) or [])
-                    if s["user_id"] == owner and s["channel_id"] == self.cid)
+                    if s["user_id"] == owner and s["channel_id"] == cid)
         await reply(interaction, f"🧬 **+{TOKEN_CAPACITY}通 → 残り {total}通**")
 
 # ==============================
@@ -1063,7 +1062,7 @@ async def cmd_seed(interaction: discord.Interaction):
     await interaction.response.send_message(
         f"## ✅ **設置 {len(mine) + 1}本**\n残り **{total}通**\n"
         f"🧬 で +{TOKEN_CAPACITY}通（連打可）\n-# {int(SEED_TTL / 60)}分有効。`/spamall` で発射。",
-        view=BreedView(interaction.user.id, cid), ephemeral=True)
+        view=BreedView(interaction.user.id), ephemeral=True)
 
 @tree.command(name="seedlist", description="設置済みチャンネルを表示")
 @app_commands.allowed_installs(guilds=True, users=True)
@@ -1354,6 +1353,10 @@ async def on_ready():
                 bot.add_view(v)
             except Exception as e:
                 print(f"[ready] add_view失敗: {type(e).__name__}: {e}")
+    try:
+        bot.add_view(BreedView(0))
+    except Exception as e:
+        print(f"[ready] add_view失敗: {type(e).__name__}: {e}")
     asyncio.create_task(_slow_setup())   # ここで待たない
 
 async def _slow_setup():
@@ -1383,7 +1386,7 @@ async def on_close():
 keep_alive()
 
 if not BOT_TOKEN:
-    print("WARNING: BOT_TOKEN 未設定（5秒ごとに再試行します）")
+    print("WARNING: BOT_TOKEN 未設定（5秒ごとに再試行する）")
 
 while True:
     try:
@@ -1392,4 +1395,4 @@ while True:
         break
     except Exception as e:
         print(f"[main] 停止: {type(e).__name__}: {e}")
-        time.sleep(3)
+    time.sleep(3)
