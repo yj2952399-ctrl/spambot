@@ -21,14 +21,17 @@
 #  - Viewは全部 add_view で永続化（再起動してもボタンが死なない）
 #
 # 【修正】/bomb の全弾発射
-#  - 並列数は変更なし（BOMB_CONCURRENCY=30 の一斉発射のまま）
+#  - 並列数（30コルーチン同時）は変更なし
+#  - ただしソケットは使い回す（limit_per_host=8）。
+#    30本を一気に張ると Broken pipe / gateway 14秒遅延で全滅するため。
+#    コルーチンは30本同時、接続は8本を使い回すだけなので体感は変わらない
+#  - 切断系（Broken pipe / 接続断）は待たずに即リトライ
 #  - 全弾GIF添付は既定OFF（BOMB_ATTACH）
-#  - 全体タイムアウトで gather を丸ごとキャンセルするのをやめた
-#  - 1発目だけ先に単独で撃って、結果をログに出す（切り分け用プローブ）
+#  - 全体タイムアウトで gather を丸ごとキャンセルしない
+#  - 1発目だけ先に単独で撃って結果をログに出す（切り分け用プローブ）
 #  - 失敗時は status と本文先頭をログに出す
-#  - 起動時に discord.com への接続を温める（DNS/TLSを発射中に張らない）
-#  - 発射中は元メッセージを2秒ごとに編集して進捗表示
-#  - 失効以外で失敗した弾は弾倉へ戻す（弾を失わない）
+#  - 起動時に接続を数本温める
+#  - 失効以外で失敗した弾は弾倉へ戻す
 # ============================================================
 
 import asyncio
@@ -36,6 +39,7 @@ import io
 import json
 import os
 import random
+import socket
 import threading
 import time
 import traceback
@@ -57,7 +61,7 @@ BOT_TOKEN = os.environ.get("BOT_TOKEN")
 
 RAID_HEADER = "# raid by TOISHIN!!!!!!!!"
 SERVER_NAME = "トイ神の集い"
-DESCRIPTION = "Orangestarは神！！！！今すぐOrangestarの曲を聴いて君も蜜柑星人になろう🍊https://youtube.com/@orangestaras?si=4hTpCZZX5vrfMeTi"
+DESCRIPTION = "Orangestarは神！！！！今すぐOrangestarの曲を聴いて君も蜜柑星人になろう🍊https://youtube.com/@orangestaras?si=WfcQEqBYvcgqC7PT"
 INVITE = "https://discord.gg/EWJCrsGVbg"
 
 MAX_PER_PRESS = 6           # 1ボタンあたりの上限（1通目は interaction.response）
@@ -68,14 +72,18 @@ SEED_TTL = 14 * 60
 SHOTS_PER_PRESS = 3         # 🧺 1回で積む弾
 STOCK_MAX = 30              # 弾倉上限（= 1回の🚀で撃ち切る最大数）
 STOCK_TTL = 13 * 60
-BOMB_CONCURRENCY = 30       # 瞬間火力（変更なし）
+BOMB_CONCURRENCY = 30       # 同時に走るコルーチン数（変更なし）
+
+# ソケットは絞って使い回す（張りすぎると Broken pipe で全滅する）
+SOCK_LIMIT = 32             # 全体の同時接続上限
+SOCK_PER_HOST = 8           # discord.com への同時接続上限（ここが本数）
 
 # /bomb の1発
 BOMB_ATTACH = False         # True にすると全弾GIF添付（重い／既定は lite）
-SHOT_TIMEOUT = 90.0         # 1回の試行のタイムアウト
+SHOT_TIMEOUT = 45.0         # 1回の試行のタイムアウト
 SHOT_DEADLINE = 150.0       # 1発の絶対上限（締切）
-SHOT_RETRIES = 20           # 429で並び直す回数（締切が先に来たら打ち切り）
-SHOT_JITTER = 0.3           # 同時突入を散らす最大遅延(秒)
+SHOT_RETRIES = 20           # 429/切断で並び直す回数（締切が先に来たら打ち切り）
+SHOT_JITTER = 0.2           # 同時突入を散らす最大遅延(秒)
 PROBE_TIMEOUT = 15.0        # 1発目のプローブ用タイムアウト
 PROBE_RETRIES = 3
 PROGRESS_EVERY = 2.0        # 進捗編集の間隔
@@ -384,7 +392,12 @@ _session: Optional[aiohttp.ClientSession] = None
 def http() -> aiohttp.ClientSession:
     global _session
     if _session is None or _session.closed:
-        conn = aiohttp.TCPConnector(limit=0, ttl_dns_cache=300)
+        conn = aiohttp.TCPConnector(
+            limit=SOCK_LIMIT,
+            limit_per_host=SOCK_PER_HOST,
+            ttl_dns_cache=300,
+            enable_cleanup_closed=True,
+        )
         _session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=120), connector=conn)
     return _session
 
@@ -420,7 +433,7 @@ def _retry_after(r, body: dict) -> float:
 async def _post(url: str, payload: dict, headers=None, gif: Optional[bytes] = None,
                 timeout: float = 20.0, retries: int = RETRY_MAX,
                 deadline: Optional[float] = None, tag: str = ""):
-    """(成功, status)。429/5xxは待って再送、401/403/404/4xxは即諦め。
+    """(成功, status)。429/5xx/切断は待って再送、401/403/404/4xxは即諦め。
 
     timeout は「1回の試行」に対してだけ効かせる。
     deadline（time.monotonic()基準）を過ぎたら諦める。
@@ -470,6 +483,10 @@ async def _post(url: str, payload: dict, headers=None, gif: Optional[bytes] = No
             raise
         except asyncio.TimeoutError:
             print(f"[http]{tag} タイムアウト（{timeout:.0f}秒）")
+        except (aiohttp.ClientConnectionError, OSError) as e:
+            # Broken pipe / 接続断。待たずにすぐ張り直す
+            print(f"[http]{tag} 切断 {type(e).__name__}: {e}")
+            wait = random.uniform(0.1, 0.4)
         except Exception as e:
             print(f"[http]{tag} {type(e).__name__}: {e}")
         if i + 1 < retries:
@@ -499,13 +516,16 @@ async def user_me(token: str) -> Optional[dict]:
         return None
 
 async def warm_connection():
-    """起動直後に discord.com との DNS/TLS を張っておく（発射中に張らせない）。"""
-    try:
-        async with http().get(f"{API}/gateway",
-                              timeout=aiohttp.ClientTimeout(total=10)) as r:
-            print(f"[warm] /gateway {r.status}")
-    except Exception as e:
-        print(f"[warm] 失敗: {type(e).__name__}: {e}")
+    """起動直後に接続を数本張っておく（発射中にハンドシェイクさせない）。"""
+    async def one(i: int):
+        try:
+            async with http().get(f"{API}/gateway",
+                                  timeout=aiohttp.ClientTimeout(total=10)) as r:
+                return r.status
+        except Exception as e:
+            return f"{type(e).__name__}"
+    res = await asyncio.gather(*(one(i) for i in range(4)))
+    print(f"[warm] {res}")
 
 # ==============================
 # 返信ヘルパ
@@ -1518,7 +1538,7 @@ async def _slow_setup():
     if _setup_done:
         return
     _setup_done = True
-    await warm_connection()              # DNS/TLSを先に張る
+    await warm_connection()              # 接続を先に数本張る
     await gif_bytes()                    # 先にGIFを温めておく
     for guild in list(bot.guilds):
         gc_seeds(guild.id)
