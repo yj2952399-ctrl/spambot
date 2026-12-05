@@ -17,7 +17,8 @@
 #  - normal は全弾GIF添付（lite は本文のみ）
 #  - ディスク書き込みはデバウンス（1.5秒まとめ）
 #  - on_ready は即return（同期やリストアは裏で回す・多重実行しない）
-#  - /bomb だけ例外。弾倉1個=1通、🧺1回で5発
+#  - /bomb だけ例外。弾倉1個=1通、🧺1回で3発、🚀は全弾を一斉発射
+#  - Viewは全部 add_view で永続化（再起動してもボタンが死なない）
 # ============================================================
 
 import asyncio
@@ -54,10 +55,11 @@ TOKEN_CAPACITY = 5          # 1つのインタラクショントークンの残�
 MAX_SEEDS_PER_CHANNEL = 40
 SEED_TTL = 14 * 60
 
-SHOTS_PER_PRESS = 5         # 🧺 1回で積む弾
-STOCK_MAX = 30
+SHOTS_PER_PRESS = 3         # 🧺 1回で積む弾（トークン容量5に対し 返信1+3発 で収まる）
+STOCK_MAX = 30              # 弾倉上限（= 1回の🚀で撃ち切る最大数）
 STOCK_TTL = 13 * 60
-BOMB_CONCURRENCY = 30
+BOMB_CONCURRENCY = 30       # 瞬間火力。トークンは🧺ごとに別なので429にならない
+BOMB_TIMEOUT = 20.0         # 応答が必ず返るようにする保険
 
 USER_BURST, USER_PER = 5.0, 5.0
 SEED_BURST, SEED_PER = 5.0, 5.0
@@ -80,8 +82,6 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CFG_PATH = os.environ.get("CFG_PATH", os.path.join(BASE_DIR, "config.json"))
 SEED_PATH = os.environ.get("SEED_PATH", os.path.join(BASE_DIR, "seeds.json"))
 
-GIF_FRAME_MS = 30           # 1フレームの表示時間(ms)
-GIF_BLINK_CYCLES = 3        # 色パターンの繰り返し回数
 # ==============================
 # 設定ストア
 # ==============================
@@ -290,6 +290,26 @@ def stock_drop(uid: int, cid) -> int:
     STOCK.pop((uid, cid), None)
     return n
 
+def stock_take(uid: int, cid, n: int) -> list[str]:
+    """先頭から最大 n 発ぶん取り出す。"""
+    items = stock_live(uid, cid)
+    n = max(1, n)
+    take, rest = items[:n], items[n:]
+    if rest:
+        STOCK[(uid, cid)] = rest
+    else:
+        STOCK.pop((uid, cid), None)
+    return [t for _, t in take]
+
+def stock_return(uid: int, cid, tokens: list[str]):
+    """送信に失敗した弾を弾倉へ戻す（時計をリセットして延命）。"""
+    if not tokens:
+        return
+    items = stock_live(uid, cid)
+    now = time.monotonic()
+    items.extend((now, t) for t in tokens)
+    STOCK[(uid, cid)] = items[:STOCK_MAX]
+
 def stock_prune():
     now = time.monotonic()
     for key, items in list(STOCK.items()):
@@ -342,7 +362,8 @@ _session: Optional[aiohttp.ClientSession] = None
 def http() -> aiohttp.ClientSession:
     global _session
     if _session is None or _session.closed:
-        _session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20))
+        conn = aiohttp.TCPConnector(limit=0, ttl_dns_cache=300)
+        _session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20), connector=conn)
     return _session
 
 def wh_url(token: str) -> str:
@@ -428,6 +449,16 @@ async def panel(interaction: discord.Interaction, text: str, view: ui.View):
             await interaction.response.send_message(text, view=view, ephemeral=True)
     except Exception as e:
         print(f"[panel] {type(e).__name__}: {e}")
+
+def panel_owner(interaction: discord.Interaction, fallback: int) -> int:
+    """再起動後でも実行者を復元できるようにメッセージのメタ情報から取る。"""
+    msg = interaction.message
+    if msg is not None:
+        meta = getattr(msg, "interaction_metadata", None) or getattr(msg, "interaction", None)
+        uid = getattr(getattr(meta, "user", None), "id", None)
+        if uid:
+            return int(uid)
+    return fallback
 
 # ==============================
 # キープアライブ
@@ -708,15 +739,18 @@ class SpamView(ui.View):
         super().__init__(timeout=None)
         self.owner = owner
         self.mention = mention
+        b = ui.Button(label="送信", style=discord.ButtonStyle.danger, emoji="📢",
+                      custom_id=f"spam:go:{1 if mention else 0}")
+        b.callback = self.go
+        self.add_item(b)
 
-    @ui.button(label="送信", style=discord.ButtonStyle.danger, emoji="📢",
-               custom_id="spam:go")
-    async def go(self, interaction: discord.Interaction, _):
-        if interaction.user.id != self.owner:
+    async def go(self, interaction: discord.Interaction):
+        owner = panel_owner(interaction, self.owner)
+        if interaction.user.id != owner:
             await reply(interaction, "## ❌ **このボタンは実行者専用です。**")
             return
-        c = cfg(self.owner)
-        await burst_here(interaction, want_count(self.owner), self.mention,
+        c = cfg(owner)
+        await burst_here(interaction, want_count(owner), self.mention,
                          c["roles"], c["power"], c["interval"])
 
 # ==============================
@@ -727,11 +761,14 @@ class SpamAllView(ui.View):
         super().__init__(timeout=None)
         self.owner = owner
         self.mention = mention
+        b = ui.Button(label="全chに送信", style=discord.ButtonStyle.danger, emoji="💥",
+                      custom_id=f"spamall:go:{1 if mention else 0}")
+        b.callback = self.go
+        self.add_item(b)
 
-    @ui.button(label="全chに送信", style=discord.ButtonStyle.danger, emoji="💥",
-               custom_id="spamall:go")
-    async def go(self, interaction: discord.Interaction, _):
-        if interaction.user.id != self.owner:
+    async def go(self, interaction: discord.Interaction):
+        owner = panel_owner(interaction, self.owner)
+        if interaction.user.id != owner:
             await reply(interaction, "## ❌ **このボタンは実行者専用です。**")
             return
         if interaction.guild is None:
@@ -743,15 +780,15 @@ class SpamAllView(ui.View):
             return
 
         gid = interaction.guild_id
-        c = cfg(self.owner)
-        n = want_count(self.owner)
+        c = cfg(owner)
+        n = want_count(owner)
         targets: list[tuple[int, str]] = []
 
-        if c["auto"] and alive_users(self.owner):
-            targets = [(ch.id, ch.name) for ch in sendable(interaction.guild, interaction.user, self.owner)]
+        if c["auto"] and alive_users(owner):
+            targets = [(ch.id, ch.name) for ch in sendable(interaction.guild, interaction.user, owner)]
         else:
             seen = set()
-            for s in user_seeds(gid, self.owner):
+            for s in user_seeds(gid, owner):
                 if remaining(s) > 0 and s["channel_id"] not in seen:
                     seen.add(s["channel_id"])
                     targets.append((s["channel_id"], s["channel_name"]))
@@ -764,7 +801,7 @@ class SpamAllView(ui.View):
 
         async def worker(cid: int, name: str):
             nonlocal ok, fail
-            o, f = await send_to(self.owner, gid, cid, n, self.mention,
+            o, f = await send_to(owner, gid, cid, n, self.mention,
                                  c["roles"], c["power"], c["interval"])
             ok += o
             fail += f
@@ -785,77 +822,105 @@ class BombView(ui.View):
         super().__init__(timeout=None)
         self.owner = owner
         self.mention = mention
+        flag = 1 if mention else 0
+        b1 = ui.Button(label=f"+{SHOTS_PER_PRESS}発 貯める", style=discord.ButtonStyle.secondary,
+                       emoji="🧺", custom_id=f"bomb:stock:{flag}")
+        b1.callback = self.stock
+        b2 = ui.Button(label="全弾 撃つ", style=discord.ButtonStyle.danger,
+                       emoji="🚀", custom_id=f"bomb:fire:{flag}")
+        b2.callback = self.fire
+        b3 = ui.Button(label="破棄", style=discord.ButtonStyle.secondary, emoji="🗑",
+                       custom_id=f"bomb:discard:{flag}")
+        b3.callback = self.discard
+        for b in (b1, b2, b3):
+            self.add_item(b)
 
-    async def _guard(self, interaction) -> bool:
-        if interaction.user.id != self.owner:
+    async def _guard(self, interaction) -> Optional[int]:
+        owner = panel_owner(interaction, self.owner)
+        if interaction.user.id != owner:
             await reply(interaction, "## ❌ **このパネルは実行者専用です。**")
-            return False
-        return True
+            return None
+        return owner
 
-    @ui.button(label="+5発 貯める", style=discord.ButtonStyle.secondary, emoji="🧺",
-               custom_id="bomb:stock")
-    async def stock(self, interaction: discord.Interaction, _):
-        if not await self._guard(interaction):
+    @ui.button  # 使わないが型補完用に残しても可
+    async def _noop(self):
+        pass
+
+    async def stock(self, interaction: discord.Interaction):
+        owner = await self._guard(interaction)
+        if owner is None:
             return
         try:
-            await interaction.response.defer(ephemeral=False)
+            await interaction.response.defer(ephemeral=True)   # 最初にACK
         except Exception:
             return
         cid = interaction.channel_id
-        have = len(stock_live(self.owner, cid))
-        if have + SHOTS_PER_PRESS > STOCK_MAX:
+        have = len(stock_live(owner, cid))
+        if have >= STOCK_MAX:
             await reply(interaction, f"## ⚠️ **満杯です（{have}/{STOCK_MAX}発）**\n-# 🚀 で撃ってください。")
             return
-        n = stock_put(self.owner, cid, interaction.token, SHOTS_PER_PRESS)
+        add = min(SHOTS_PER_PRESS, STOCK_MAX - have)
+        n = stock_put(owner, cid, interaction.token, add)
         await reply(interaction,
-                    f"🧺 **+{SHOTS_PER_PRESS}発 → {n}発**\n-# このチャンネル専用・{int(STOCK_TTL / 60)}分有効")
+                    f"🧺 **+{add}発 → {n}発**\n-# このチャンネル専用・{int(STOCK_TTL / 60)}分有効")
 
-    @ui.button(label="爆撃", style=discord.ButtonStyle.danger, emoji="🚀",
-               custom_id="bomb:fire")
-    async def fire(self, interaction: discord.Interaction, _):
-        if not await self._guard(interaction):
+    async def fire(self, interaction: discord.Interaction):
+        owner = await self._guard(interaction)
+        if owner is None:
             return
         try:
             await interaction.response.defer(ephemeral=True)
         except Exception:
             return
+
         cid = interaction.channel_id
-        items = [t for _, t in stock_live(self.owner, cid)]
+        c = cfg(owner)
+        gif = await take_gif(c["power"])              # 先に温める（ACK後なので安全）
+        items = stock_take(owner, cid, STOCK_MAX)     # 全弾
         if not items:
             await reply(interaction, "## ℹ️ **弾倉は空です。**\n🧺 で貯めてください。")
             return
-        stock_drop(self.owner, cid)
 
-        c = cfg(self.owner)
         body = build_body(interaction.guild, self.mention, c["roles"])
         payload, _, _ = make_payload(body, self.mention, c["roles"], c["power"])
-        gif = await take_gif(c["power"])
         sem = asyncio.Semaphore(BOMB_CONCURRENCY)
         ok = fail = 0
+        retry: list[str] = []
 
         async def shot(token: str):
             nonlocal ok, fail
             async with sem:
-                good, _ = await followup(token, payload, gif)
-                if good:
-                    ok += 1
-                else:
-                    fail += 1
+                good, status = await followup(token, payload, gif)
+            if good:
+                ok += 1
+            else:
+                fail += 1
+                # 失効していない失敗は弾倉に戻す
+                if status not in (401, 403, 404):
+                    retry.append(token)
 
         print(f"[bomb] {len(items)}発")
-        await asyncio.gather(*(shot(t) for t in items))
-        await reply(interaction, f"# 🚀 **{len(items)}発 撃ちました**\n✅ {ok} / ❌ {fail}")
+        try:
+            await asyncio.wait_for(asyncio.gather(*(shot(t) for t in items)),
+                                   timeout=BOMB_TIMEOUT)
+        except asyncio.TimeoutError:
+            print("[bomb] 発射タイムアウト")
 
-    @ui.button(label="破棄", style=discord.ButtonStyle.secondary, emoji="🗑",
-               custom_id="bomb:discard")
-    async def discard(self, interaction: discord.Interaction, _):
-        if not await self._guard(interaction):
+        stock_return(owner, cid, retry)
+        left = len(stock_live(owner, cid))
+        await reply(interaction,
+                    f"# 🚀 **{len(items)}発 撃ちました**\n✅ {ok} / ❌ {fail}\n"
+                    f"-# 残り {left}発")
+
+    async def discard(self, interaction: discord.Interaction):
+        owner = await self._guard(interaction)
+        if owner is None:
             return
         try:
             await interaction.response.defer(ephemeral=True)
         except Exception:
             return
-        n = stock_drop(self.owner, interaction.channel_id)
+        n = stock_drop(owner, interaction.channel_id)
         await reply(interaction, f"🗑 **{n}発 破棄しました**")
 
 # ==============================
@@ -866,11 +931,14 @@ class BreedView(ui.View):
         super().__init__(timeout=None)
         self.owner = owner
         self.cid = cid
+        b = ui.Button(label="+5通", style=discord.ButtonStyle.success, emoji="🧬",
+                      custom_id="breed:go")
+        b.callback = self.breed
+        self.add_item(b)
 
-    @ui.button(label="+5通", style=discord.ButtonStyle.success, emoji="🧬",
-               custom_id="breed:go")
-    async def breed(self, interaction: discord.Interaction, _):
-        if interaction.user.id != self.owner:
+    async def breed(self, interaction: discord.Interaction):
+        owner = panel_owner(interaction, self.owner)
+        if interaction.user.id != owner:
             await reply(interaction, "## ❌ **このボタンは実行者専用です。**")
             return
         gid = interaction.guild_id
@@ -883,15 +951,15 @@ class BreedView(ui.View):
 
         gc_seeds(gid)
         mine = [s for s in (SEEDS.get(gid) or [])
-                if s["user_id"] == self.owner and s["channel_id"] == self.cid]
+                if s["user_id"] == owner and s["channel_id"] == self.cid]
         if len(mine) >= MAX_SEEDS_PER_CHANNEL:
             await reply(interaction, f"## ⚠️ **上限 {MAX_SEEDS_PER_CHANNEL}本**\n-# `/seedclear` で解除。")
             return
 
         name = getattr(interaction.channel, "name", None) or str(self.cid)
-        add_seed(gid, self.cid, self.owner, interaction.token, name)
+        add_seed(gid, self.cid, owner, interaction.token, name)
         total = sum(remaining(s) for s in (SEEDS.get(gid) or [])
-                    if s["user_id"] == self.owner and s["channel_id"] == self.cid)
+                    if s["user_id"] == owner and s["channel_id"] == self.cid)
         await reply(interaction, f"🧬 **+{TOKEN_CAPACITY}通 → 残り {total}通**")
 
 # ==============================
@@ -944,7 +1012,7 @@ async def cmd_spam(interaction: discord.Interaction, everyone: Optional[str] = N
 # ==============================
 # /bomb
 # ==============================
-@tree.command(name="bomb", description="🧺で貯めて🚀で一斉発射（チャンネルごとの弾倉）")
+@tree.command(name="bomb", description="🧺で3発貯めて🚀で全弾一斉発射（チャンネルごとの弾倉）")
 @app_commands.allowed_installs(guilds=True, users=True)
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 @app_commands.describe(everyone="@everyone の扱い（未指定＝自分の設定）")
@@ -964,7 +1032,7 @@ async def cmd_bomb(interaction: discord.Interaction, everyone: Optional[str] = N
         f"📋 @everyone: {'つける' if mention else 'つけない'}\n"
         f"🧺 弾倉: {len(stock_live(interaction.user.id, cid))}発\n"
         f"-# 🧺 1回 {SHOTS_PER_PRESS}発（最大{STOCK_MAX}発・{int(STOCK_TTL / 60)}分）\n"
-        f"-# 🚀 一斉発射 / 🗑 破棄",
+        f"-# 🚀 全弾一斉発射 / 🗑 破棄",
         BombView(interaction.user.id, mention),
     )
 
@@ -1279,6 +1347,13 @@ async def on_ready():
     global APP_ID
     APP_ID = bot.application_id
     print(f"[ready] {bot.user} / app={APP_ID}")
+    # 永続View登録（再起動してもボタンが反応する）
+    for m in (True, False):
+        for v in (BombView(0, m), SpamView(0, m), SpamAllView(0, m)):
+            try:
+                bot.add_view(v)
+            except Exception as e:
+                print(f"[ready] add_view失敗: {type(e).__name__}: {e}")
     asyncio.create_task(_slow_setup())   # ここで待たない
 
 async def _slow_setup():
