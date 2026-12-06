@@ -33,6 +33,13 @@
 #  - 停止ボタン（🛑）でいつでも中断。進捗はパネルを2秒ごとに書き換え
 #  - 送信はワーカー40本＋トークン×チャンネルのバケットで律速（429は待つ）
 #
+# 【修正】チャンネル解決をキャッシュ非依存に
+#  - guild.text_channels / get_channel はキャッシュ依存で、Bot未参加の
+#    ユーザーインストール環境だと常に0件になるため REST に変更
+#  - 一覧は「ユーザートークン → Botトークン → キャッシュ」の順で取得
+#  - ID・<#ID> は一覧に無くてもそのまま採用（スレッド等も指定可能）
+#  - 名前は一覧の完全一致（# は無視・大文字小文字無視）
+#
 # 【修正】/bomb の全弾発射
 #  - 並列数（30コルーチン同時）は変更なし
 #  - ただしソケットは使い回す（limit_per_host=8）。
@@ -93,6 +100,7 @@ MAX_TOTAL = 500             # 1回の実行で撃てる合計通数（上限）
 MENTION_MAX = 10            # ランダムメンションの最大人数
 TOKEN_CONCURRENCY = 40      # 同時送信ワーカー数（バケットで結局待たされる）
 MEMBER_CACHE_TTL = 600      # ランダムメンション用のメンバー一覧キャッシュ
+CHANNEL_CACHE_TTL = 120     # チャンネル一覧キャッシュ
 
 # ソケットは絞って使い回す（張りすぎると Broken pipe で全滅する）
 SOCK_LIMIT = 32             # 全体の同時接続上限
@@ -370,6 +378,101 @@ def stock_prune():
             STOCK.pop(key, None)
 
 # ==============================
+# チャンネル一覧（キャッシュ非依存・REST）
+# ==============================
+_CHANNEL_CACHE: dict[int, tuple[float, list[tuple[int, str]]]] = {}
+
+async def list_channels(owner: int, guild) -> list[tuple[int, str]]:
+    """(channel_id, name) の一覧。ユーザートークン → Bot → キャッシュの順。"""
+    gid = guild.id
+    hit = _CHANNEL_CACHE.get(gid)
+    if hit and time.time() - hit[0] < CHANNEL_CACHE_TTL:
+        return hit[1]
+
+    def parse(data) -> list[tuple[int, str]]:
+        return [(int(c["id"]), c.get("name") or str(c["id"]))
+                for c in data if c.get("type") in (0, 5)]   # テキスト / アナウンス
+
+    out: list[tuple[int, str]] = []
+    for t in alive_users(owner):
+        try:
+            async with http().get(
+                f"{API}/guilds/{gid}/channels",
+                headers={"Authorization": t["token"], "User-Agent": USER_UA},
+                timeout=aiohttp.ClientTimeout(total=10),
+            ) as r:
+                if r.status == 200:
+                    out = parse(await r.json())
+                    if out:
+                        break
+                elif r.status == 401:
+                    t["ok"] = False
+                else:
+                    print(f"[chan] user status={r.status}")
+        except Exception as e:
+            print(f"[chan] user {type(e).__name__}: {e}")
+
+    if not out and BOT_TOKEN:
+        try:
+            async with http().get(
+                f"{API}/guilds/{gid}/channels",
+                headers={"Authorization": f"Bot {BOT_TOKEN}"},
+                timeout=aiohttp.ClientTimeout(total=10),
+            ) as r:
+                if r.status == 200:
+                    out = parse(await r.json())
+                else:
+                    print(f"[chan] bot status={r.status}")
+        except Exception as e:
+            print(f"[chan] bot {type(e).__name__}: {e}")
+
+    if not out:
+        out = [(c.id, c.name) for c in getattr(guild, "text_channels", [])]
+
+    if out:
+        _CHANNEL_CACHE[gid] = (time.time(), out)
+    return out
+
+def resolve_channels(index: list[tuple[int, str]], raw: str) -> tuple[list[int], list[str]]:
+    """`<#id>` / `id` / `#name` / `name` をカンマ・空白・読点区切りで受ける。
+
+    ID・メンションは一覧に無くてもそのまま採用（スレッド等）。
+    名前は一覧の完全一致のみ。
+    """
+    by_name: dict[str, int] = {}
+    for cid, name in index:
+        by_name.setdefault(name.lower(), cid)
+
+    out: list[int] = []
+    unknown: list[str] = []
+    seen: set[int] = set()
+    for part in re.split(r"[,\s、]+", raw.strip()):
+        if not part:
+            continue
+        body = part.lstrip("#")
+        m = re.search(r"<#(\d+)>", part)
+        cid: Optional[int] = None
+        if m:
+            cid = int(m.group(1))
+        elif body.isdigit():
+            cid = int(body)
+        else:
+            cid = by_name.get(body.lower())
+        if cid is None:
+            unknown.append(part)
+            continue
+        if cid in seen:
+            continue
+        seen.add(cid)
+        out.append(cid)
+    return out, unknown
+
+def filter_ignore(owner: int, index: list[tuple[int, str]]) -> list[int]:
+    pats = [p.lower() for p in cfg(owner)["ignore"]]
+    return [cid for cid, name in index
+            if not (pats and any(name.lower().startswith(p) for p in pats))]
+
+# ==============================
 # /tokenspam の計画（パネルごとに保持）と実行中タスク
 # ==============================
 TOKEN_PLANS: dict[tuple, dict] = {}
@@ -380,32 +483,6 @@ def token_plan_set(key: tuple, targets: list[int], count: int, mentions: int):
     if len(TOKEN_PLANS) > 200:
         TOKEN_PLANS.clear()
     TOKEN_PLANS[key] = {"targets": targets, "count": count, "mentions": mentions}
-
-def resolve_channels(guild, raw: str) -> tuple[list[int], list[str]]:
-    """`<#id>` / `id` / `#name` / `name` をカンマ・空白区切りで受ける。"""
-    by_name = {ch.name.lower(): ch for ch in guild.text_channels}
-    out: list[int] = []
-    unknown: list[str] = []
-    seen: set[int] = set()
-    for part in re.split(r"[,\s、]+", raw.strip()):
-        if not part:
-            continue
-        ch = None
-        m = re.search(r"<#(\d+)>", part)
-        if m:
-            ch = guild.get_channel(int(m.group(1)))
-        elif part.isdigit():
-            ch = guild.get_channel(int(part))
-        else:
-            ch = by_name.get(part.lstrip("#").lower())
-        if ch is None or not isinstance(ch, (discord.TextChannel, discord.Thread)):
-            unknown.append(part)
-            continue
-        if ch.id in seen:
-            continue
-        seen.add(ch.id)
-        out.append(ch.id)
-    return out, unknown
 
 # ==============================
 # ランダムメンション用のメンバー収集
@@ -927,9 +1004,10 @@ async def send_to(uid: int, gid: Optional[int], cid: int, n: int,
     return await burst_seeds(gid, cid, uid, n, mention, roles, power, interval)
 
 def sendable(guild, member, uid: int) -> list:
+    """キャッシュ由来のフォールバック（sendable 判定は緩め）。"""
     pats = [p.lower() for p in cfg(uid)["ignore"]]
     out = []
-    for ch in guild.text_channels:
+    for ch in getattr(guild, "text_channels", []):
         if pats and any(ch.name.lower().startswith(p) for p in pats):
             continue
         if member is not None:
@@ -1069,10 +1147,13 @@ class TokenSpamView(ui.View):
         plan = TOKEN_PLANS.get(key)
         if not plan:
             # 再起動などで計画が消えていたら「全ch・既定数」で組み直す
-            targets = [ch.id for ch in sendable(interaction.guild, interaction.user, owner)]
+            index = await list_channels(owner, interaction.guild)
+            targets = filter_ignore(owner, index)
+            if not targets:
+                targets = [ch.id for ch in sendable(interaction.guild, interaction.user, owner)]
             plan = {
                 "targets": targets,
-                "count": min(MAX_TOTAL, len(targets) * want_count(owner)),
+                "count": min(MAX_TOTAL, max(1, len(targets)) * want_count(owner)),
                 "mentions": 0,
             }
         if not plan["targets"]:
@@ -1623,15 +1704,23 @@ async def cmd_tokenspam(interaction: discord.Interaction, channels: Optional[str
     explicit = bool(channels and channels.strip())
     unknown: list[str] = []
 
+    # 一覧は必ず REST から取る（Bot未参加でも解決できるように）
+    index = await list_channels(owner, interaction.guild)
+
     if explicit:
-        targets, unknown = resolve_channels(interaction.guild, channels)
+        targets, unknown = resolve_channels(index, channels)
         if not targets:
-            await reply(interaction, f"## ❌ **チャンネルが読めません**\n`{channels}`")
+            await reply(interaction,
+                        f"## ❌ **チャンネルが読めません**\n`{channels}`\n"
+                        f"-# 一覧 {len(index)}件。`#名前` か ID をカンマ区切りで。")
             return
     else:
-        targets = [ch.id for ch in sendable(interaction.guild, interaction.user, owner)]
+        targets = filter_ignore(owner, index)
         if not targets:
-            await reply(interaction, "## ❌ **送信先がありません。**")
+            targets = [ch.id for ch in sendable(interaction.guild, interaction.user, owner)]
+        if not targets:
+            await reply(interaction, "## ❌ **送信先がありません。**\n"
+                                     "-# チャンネルを明示指定するか `/setignore` を確認してください。")
             return
 
     token_plan_set((owner, interaction.channel_id), targets, count, mentions)
