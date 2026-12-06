@@ -35,20 +35,22 @@
 #  - 送信は POST /interactions（type2 → type3）。with_response でメッセージIDを取得
 #  - 押下間隔 delay 秒（0＝最速）。チャンネルは EXT_CONCURRENCY 並列
 #
+# 【修正】/interactions が 50035 INVALID_VERSION で弾かれる件
+#  - data.version はコマンドの実バージョン（スノーフレーク）が必要
+#  - 起動時に /applications/{id}/commands から id と version を取得して保持
+#  - 400 INVALID_VERSION が返ったらキャッシュを捨てて一度だけ取り直す
+#
 # 【修正】/interactions が Cannot serialize non-str key で全滅していた件
-#  - aiohttp の json= をやめ、json.dumps(ensure_ascii=False) で自前直列化して
-#    data= で送る（Content-Type は明示）。失敗時はキー一覧をログに出す
+#  - aiohttp の json= をやめ、json.dumps(ensure_ascii=False) で自前直列化
 #
 # 【修正】チャンネル解決をキャッシュ非依存に
 #  - 一覧は「ユーザートークン → Botトークン → キャッシュ」の順で REST 取得
 #  - ID・<#ID> は一覧に無くてもそのまま採用（スレッド等も指定可能）
-#  - 名前は一覧の完全一致（# は無視・大文字小文字無視）
 #
 # 【修正】/bomb の全弾発射
 #  - ソケットは使い回す（limit_per_host=8）
 #  - 切断系（Broken pipe / 接続断）は待たずに即リトライ
 #  - 全弾GIF添付は既定OFF（BOMB_ATTACH）
-#  - 全体タイムアウトで gather を丸ごとキャンセルしない
 #  - 1発目だけ先に単独で撃って結果をログに出す（切り分け用プローブ）
 #  - 失効以外で失敗した弾は弾倉へ戻す
 # ============================================================
@@ -573,7 +575,7 @@ def bucket(key: tuple, burst: float, per: float) -> Bucket:
 # HTTP
 # ==============================
 APP_ID: Optional[int] = None
-CMD_IDS: dict[str, int] = {}
+CMD_META: dict[str, dict] = {}
 _session: Optional[aiohttp.ClientSession] = None
 
 SUPER_PROPS = base64.b64encode(json.dumps({
@@ -696,6 +698,38 @@ async def user_send(utoken: str, cid: int, payload: dict, gif: Optional[bytes] =
                        headers={"Authorization": utoken, "User-Agent": USER_UA},
                        gif=gif, timeout=timeout, retries=retries)
 
+# ---- コマンドの id / version 取得（/extspam 用）----
+async def refresh_cmd_meta(names: Optional[list[str]] = None) -> bool:
+    """Bot 権限でアプリコマンド一覧を取得し id と version を保持する。"""
+    if not APP_ID or not BOT_TOKEN:
+        return False
+    try:
+        async with http().get(
+            f"{API}/applications/{APP_ID}/commands",
+            headers={"Authorization": f"Bot {BOT_TOKEN}"},
+            timeout=aiohttp.ClientTimeout(total=10),
+        ) as r:
+            if r.status != 200:
+                print(f"[cmdmeta] status={r.status} {await _text(r)}")
+                return False
+            for c in await r.json():
+                CMD_META[c["name"]] = {
+                    "id": int(c["id"]),
+                    "version": str(c.get("version") or c["id"]),
+                }
+    except Exception as e:
+        print(f"[cmdmeta] {type(e).__name__}: {e}")
+        return False
+    if names:
+        return all(n in CMD_META for n in names)
+    return True
+
+async def ensure_cmd_meta(name: str) -> Optional[dict]:
+    if name in CMD_META:
+        return CMD_META[name]
+    await refresh_cmd_meta([name])
+    return CMD_META.get(name)
+
 async def interact(utoken: str, payload: dict, with_response: bool = False,
                    retries: int = 6, tag: str = ""):
     """ユーザートークンで /interactions を叩く。(status, body) を返す。
@@ -729,7 +763,8 @@ async def interact(utoken: str, payload: dict, with_response: bool = False,
                 if r.status in (401, 403, 404):
                     print(f"[interact]{tag} 即死 status={r.status} {await _text(r)}")
                     return r.status, {}
-                print(f"[interact]{tag} status={r.status} {await _text(r)}")
+                body = await _json(r)
+                print(f"[interact]{tag} status={r.status} {str(body)[:160]}")
                 await asyncio.sleep(0.4 * (i + 1))
         except asyncio.CancelledError:
             raise
@@ -1416,8 +1451,8 @@ class ExtSpamView(ui.View):
         if not alive_users(owner):
             await update(interaction, "## ❌ **有効なユーザートークンがありません。**")
             return
-        if "spam" not in CMD_IDS:
-            await update(interaction, "## ❌ **/spam のID未取得**\n-# 起動直後は少し待ってから再実行してください。")
+        if await ensure_cmd_meta("spam") is None:
+            await update(interaction, "## ❌ **/spam のID/version未取得**\n-# 少し待ってから再実行してください。")
             return
 
         task = asyncio.create_task(self.run(interaction, owner, key, plan))
@@ -1455,7 +1490,6 @@ class ExtSpamView(ui.View):
         t = tokens[min(len(tokens), max(1, int(plan.get("token_index") or 1))) - 1]
         token = t["token"]
         gid = interaction.guild_id
-        cmd_id = CMD_IDS["spam"]
         session = str(uuid.uuid4())
         stats = {"ok": 0, "fail": 0, "done": 0}
         bad: dict[int, int] = {}
@@ -1483,15 +1517,24 @@ class ExtSpamView(ui.View):
         async def one(cid: int):
             async with sem:
                 try:
+                    meta = await ensure_cmd_meta("spam")
+                    if not meta:
+                        stats["fail"] += presses
+                        stats["done"] += presses
+                        bad[cid] = bad.get(cid, 0) + presses
+                        return
+                    cmd_id = meta["id"]
+                    version = meta["version"]
+
                     cmd_data = {
-                        "version": "1",
+                        "version": version,
                         "id": str(cmd_id),
                         "name": "spam",
                         "type": 1,
                         "options": list(opt),
                     }
                     cmd_data["application_command"] = {
-                        "version": "1",
+                        "version": version,
                         "id": str(cmd_id),
                         "name": "spam",
                         "type": 1,
@@ -1510,6 +1553,20 @@ class ExtSpamView(ui.View):
                     }
                     status, body = await interact(token, payload, with_response=True,
                                                   tag=f" cmd ch={cid}")
+
+                    # 400 INVALID_VERSION ならキャッシュを捨てて1回だけやり直す
+                    if status == 400 and "INVALID_VERSION" in json.dumps(body):
+                        CMD_META.pop("spam", None)
+                        await refresh_cmd_meta(["spam"])
+                        meta = CMD_META.get("spam")
+                        if meta:
+                            cmd_data["version"] = meta["version"]
+                            cmd_data["id"] = str(meta["id"])
+                            cmd_data["application_command"]["version"] = meta["version"]
+                            cmd_data["application_command"]["id"] = str(meta["id"])
+                            status, body = await interact(token, payload, with_response=True,
+                                                          tag=f" cmd2 ch={cid}")
+
                     msg = (body or {}).get("data") or {}
                     mid = msg.get("id")
                     custom_id = find_custom_id(msg)
@@ -2056,8 +2113,8 @@ async def cmd_extspam(interaction: discord.Interaction, channels: Optional[str] 
         await reply(interaction, "## ❌ **ユーザートークン未登録/全滅**\n`/addusertoken` で登録してください。")
         return
     token_index = max(1, min(len(tokens), int(token_index)))
-    if "spam" not in CMD_IDS:
-        await reply(interaction, "## ❌ **/spam のID未取得**\n-# 起動直後は少し待ってから再実行してください。")
+    if await ensure_cmd_meta("spam") is None:
+        await reply(interaction, "## ❌ **/spam のID/version未取得**\n-# 少し待ってから再実行してください。")
         return
 
     count = max(MSG_PER_PRESS, count)
@@ -2322,13 +2379,14 @@ async def _slow_setup():
     await gif_bytes()
     for guild in list(bot.guilds):
         gc_seeds(guild.id)
+    CMD_META.clear()
     try:
         synced = await tree.sync()
         print(f"[ready] 同期 {len(synced)}件")
-        for cmd in synced:
-            CMD_IDS[cmd.name] = cmd.id
     except Exception as e:
         print(f"[ready] 同期失敗: {type(e).__name__}: {e}")
+    # 同期後の実バージョンを REST から取り直す
+    await refresh_cmd_meta(["spam"])
 
 @bot.event
 async def on_close():
