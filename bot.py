@@ -40,6 +40,12 @@
 #  - ID・<#ID> は一覧に無くてもそのまま採用（スレッド等も指定可能）
 #  - 名前は一覧の完全一致（# は無視・大文字小文字無視）
 #
+# 【修正】/tokenspam の開始で即死していた件
+#  - worker() の idx に nonlocal が無く UnboundLocalError で落ちていた
+#  - 1件の失敗でループが死なないよう worker 内を個別 try で囲む
+#  - gather 側でも例外を拾って全ワーカーを畳み、必ず結果を表示する
+#  - タスクに done コールバックを付けて例外をログに残す（無反応化の防止）
+#
 # 【修正】/bomb の全弾発射
 #  - 並列数（30コルーチン同時）は変更なし
 #  - ただしソケットは使い回す（limit_per_host=8）。
@@ -483,6 +489,15 @@ def token_plan_set(key: tuple, targets: list[int], count: int, mentions: int):
     if len(TOKEN_PLANS) > 200:
         TOKEN_PLANS.clear()
     TOKEN_PLANS[key] = {"targets": targets, "count": count, "mentions": mentions}
+
+def run_done(task: asyncio.Task):
+    """タスクが例外で死んでもログに残す（無反応化の防止）。"""
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        print(f"[tokenspam] タスク例外: {type(exc).__name__}: {exc}")
+        traceback.print_exception(type(exc), exc, exc.__traceback__)
 
 # ==============================
 # ランダムメンション用のメンバー収集
@@ -1163,7 +1178,9 @@ class TokenSpamView(ui.View):
             await update(interaction, "## ❌ **有効なユーザートークンがありません。**")
             return
 
-        TOKEN_RUNS[key] = asyncio.create_task(self.run(interaction, owner, key, plan))
+        task = asyncio.create_task(self.run(interaction, owner, key, plan))
+        task.add_done_callback(run_done)
+        TOKEN_RUNS[key] = task
 
     async def stop(self, interaction: discord.Interaction):
         owner = await self._guard(interaction)
@@ -1236,35 +1253,44 @@ class TokenSpamView(ui.View):
                     pass
 
         async def worker():
+            nonlocal idx
             while True:
                 try:
                     cid = queue.get_nowait()
                 except asyncio.QueueEmpty:
                     return
-                async with lock:
-                    t = tokens[idx % len(tokens)]
-                    idx += 1
+                try:
+                    async with lock:
+                        t = tokens[idx % len(tokens)]
+                        idx += 1
 
-                content = body
-                if k:
-                    content = mention_prefix(pool_members, k) + body
-                am = discord.AllowedMentions(everyone=self.mention,
-                                             roles=bool(c["roles"]),
-                                             users=bool(k))
-                payload = {"content": content, "allowed_mentions": am.to_dict()}
-                if embeds:
-                    payload["embeds"] = [e.to_dict() for e in embeds]
+                    content = body
+                    if k:
+                        content = mention_prefix(pool_members, k) + body
+                    am = discord.AllowedMentions(everyone=self.mention,
+                                                 roles=bool(c["roles"]),
+                                                 users=bool(k))
+                    payload = {"content": content, "allowed_mentions": am.to_dict()}
+                    if embeds:
+                        payload["embeds"] = [e.to_dict() for e in embeds]
 
-                await bucket(("u", t["token"], cid), USER_BURST, USER_PER).acquire()
-                good, status = await user_send(t["token"], cid, payload, gif)
-                if good:
-                    stats["ok"] += 1
-                else:
-                    if status in (401, 403):
-                        t["ok"] = False
+                    await bucket(("u", t["token"], cid), USER_BURST, USER_PER).acquire()
+                    good, status = await user_send(t["token"], cid, payload, gif)
+                    if good:
+                        stats["ok"] += 1
+                    else:
+                        if status in (401, 403):
+                            t["ok"] = False
+                        stats["fail"] += 1
+                        bad[cid] = bad.get(cid, 0) + 1
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    print(f"[tokenspam] 送信例外 ch={cid}: {type(e).__name__}: {e}")
                     stats["fail"] += 1
                     bad[cid] = bad.get(cid, 0) + 1
-                stats["done"] += 1
+                finally:
+                    stats["done"] += 1
 
         print(f"[tokenspam] owner={owner} {len(targets)}ch 合計{total}通 メンション{k}")
         prog = asyncio.create_task(progress())
@@ -1274,6 +1300,11 @@ class TokenSpamView(ui.View):
             await asyncio.gather(*workers)
         except asyncio.CancelledError:
             cancelled = True
+            for w in workers:
+                w.cancel()
+            await asyncio.gather(*workers, return_exceptions=True)
+        except Exception as e:
+            print(f"[tokenspam] gather例外: {type(e).__name__}: {e}")
             for w in workers:
                 w.cancel()
             await asyncio.gather(*workers, return_exceptions=True)
