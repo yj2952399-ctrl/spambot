@@ -30,13 +30,18 @@
 #
 # 【追加】/extspam（別垢から外部アプリを叩くレーン）
 #  - トークンは1つだけ使用（番号指定可・既定は1番）
-#  - 開始で対象チャンネルへ /spam を送信し、出てきたパネルのボタンを全自動で押す
+#  - 開始で対象チャンネルへ /spam を送信し、出たパネルのボタンを全自動で押す
 #  - メッセージ数は1ボタン=5通換算。5の倍数でない端数は切り捨て
-#  - 送信は POST /interactions（type2 → type3）。with_response でメッセージIDを取得
 #  - 押下間隔 delay 秒（0＝最速）。チャンネルは EXT_CONCURRENCY 並列
 #
+# 【修正】パネルは公開せず ephemeral のまま
+#  - パネルは叩いたトークンのアカウント自身のものなので見えない問題は無い
+#  - 同一プロセスなので、/spam が応答で得たメッセージIDを LAST_PANEL に記録し
+#    /extspam はそれを待って押す（custom_id は spam:go:{0|1} で確定）
+#  - 直近メッセージ走査やパネル削除は廃止
+#
 # 【修正】/interactions が 50035 INVALID_VERSION で弾かれる件
-#  - data.version はコマンドの実バージョン（スノーフレーク）が必要
+#  - data.version はコマンドの実バージョンが必要
 #  - 起動時に /applications/{id}/commands から id と version を取得して保持
 #  - 400 INVALID_VERSION が返ったらキャッシュを捨てて一度だけ取り直す
 #
@@ -45,7 +50,6 @@
 #
 # 【修正】チャンネル解決をキャッシュ非依存に
 #  - 一覧は「ユーザートークン → Botトークン → キャッシュ」の順で REST 取得
-#  - ID・<#ID> は一覧に無くてもそのまま採用（スレッド等も指定可能）
 #
 # 【修正】/bomb の全弾発射
 #  - ソケットは使い回す（limit_per_host=8）
@@ -111,6 +115,8 @@ MSG_PER_PRESS = 5           # 1ボタン = 5通換算（端数切り捨て用）
 MAX_PRESSES = 100           # 1チャンネルあたりの押下上限
 EXT_CONCURRENCY = 3         # 同時に進めるチャンネル数
 EXT_PRESS_DELAY = 0.5       # 既定の押下間隔（秒）
+PANEL_POLL_TRIES = 16       # パネルID待ちの試行回数
+PANEL_POLL_WAIT = 0.25      # パネルID待ちの間隔（秒）
 
 # ソケットは絞って使い回す（張りすぎると Broken pipe で全滅する）
 SOCK_LIMIT = 32             # 全体の同時接続上限
@@ -475,12 +481,14 @@ def filter_ignore(owner: int, index: list[tuple[int, str]]) -> list[int]:
             if not (pats and any(name.lower().startswith(p) for p in pats))]
 
 # ==============================
-# 計画・実行タスク
+# 計画・実行タスク・パネルID受け渡し
 # ==============================
 TOKEN_PLANS: dict[tuple, dict] = {}
 TOKEN_RUNS: dict[tuple, asyncio.Task] = {}
 EXT_PLANS: dict[tuple, dict] = {}
 EXT_RUNS: dict[tuple, asyncio.Task] = {}
+# /spam が立てたパネル: channel_id -> (monotonic, message_id)
+LAST_PANEL: dict[int, tuple[float, int]] = {}
 
 def token_plan_set(key: tuple, targets: list[int], count: int, mentions: int, interval: float):
     if len(TOKEN_PLANS) > 200:
@@ -700,7 +708,6 @@ async def user_send(utoken: str, cid: int, payload: dict, gif: Optional[bytes] =
 
 # ---- コマンドの id / version 取得（/extspam 用）----
 async def refresh_cmd_meta(names: Optional[list[str]] = None) -> bool:
-    """Bot 権限でアプリコマンド一覧を取得し id と version を保持する。"""
     if not APP_ID or not BOT_TOKEN:
         return False
     try:
@@ -730,13 +737,8 @@ async def ensure_cmd_meta(name: str) -> Optional[dict]:
     await refresh_cmd_meta([name])
     return CMD_META.get(name)
 
-async def interact(utoken: str, payload: dict, with_response: bool = False,
-                   retries: int = 6, tag: str = ""):
-    """ユーザートークンで /interactions を叩く。(status, body) を返す。
-
-    aiohttp の json= はキー型で落ちることがあるので、自前で直列化して data= で送る。
-    """
-    url = f"{API}/interactions" + ("?with_response=true" if with_response else "")
+async def interact(utoken: str, payload: dict, retries: int = 6, tag: str = ""):
+    """ユーザートークンで /interactions を叩く。(status, body) を返す。"""
     try:
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     except Exception as e:
@@ -752,7 +754,7 @@ async def interact(utoken: str, payload: dict, with_response: bool = False,
     }
     for i in range(max(1, retries)):
         try:
-            async with http().post(url, data=raw, headers=headers,
+            async with http().post(f"{API}/interactions", data=raw, headers=headers,
                                    timeout=aiohttp.ClientTimeout(total=25)) as r:
                 if r.status == 429:
                     body = await _json(r)
@@ -772,14 +774,6 @@ async def interact(utoken: str, payload: dict, with_response: bool = False,
             print(f"[interact]{tag} {type(e).__name__}: {e}")
             await asyncio.sleep(0.3)
     return 0, {}
-
-def find_custom_id(message: dict) -> Optional[str]:
-    for row in message.get("components") or []:
-        for comp in row.get("components") or []:
-            cid = comp.get("custom_id")
-            if cid and comp.get("type") == 2:
-                return cid
-    return None
 
 async def user_me(token: str) -> Optional[dict]:
     try:
@@ -824,13 +818,14 @@ async def update(interaction: discord.Interaction, text: str):
         print(f"[update] {type(e).__name__}: {e}")
 
 async def panel(interaction: discord.Interaction, text: str, view: ui.View):
+    """パネルを送ってメッセージを返す（/extspam がIDを使う）。"""
     try:
         if interaction.response.is_done():
-            await interaction.edit_original_response(content=text, view=view)
-        else:
-            await interaction.response.send_message(text, view=view, ephemeral=True)
+            return await interaction.edit_original_response(content=text, view=view)
+        return await interaction.response.send_message(text, view=view, ephemeral=True)
     except Exception as e:
         print(f"[panel] {type(e).__name__}: {e}")
+        return None
 
 def panel_owner(interaction: discord.Interaction, fallback: int) -> int:
     if fallback:
@@ -1491,6 +1486,7 @@ class ExtSpamView(ui.View):
         token = t["token"]
         gid = interaction.guild_id
         session = str(uuid.uuid4())
+        custom_id = f"spam:go:{1 if self.mention else 0}"
         stats = {"ok": 0, "fail": 0, "done": 0}
         bad: dict[int, int] = {}
         stop_ev = asyncio.Event()
@@ -1551,10 +1547,9 @@ class ExtSpamView(ui.View):
                         "nonce": snowflake(),
                         "data": cmd_data,
                     }
-                    status, body = await interact(token, payload, with_response=True,
-                                                  tag=f" cmd ch={cid}")
+                    started = time.monotonic()
+                    status, body = await interact(token, payload, tag=f" cmd ch={cid}")
 
-                    # 400 INVALID_VERSION ならキャッシュを捨てて1回だけやり直す
                     if status == 400 and "INVALID_VERSION" in json.dumps(body):
                         CMD_META.pop("spam", None)
                         await refresh_cmd_meta(["spam"])
@@ -1564,14 +1559,26 @@ class ExtSpamView(ui.View):
                             cmd_data["id"] = str(meta["id"])
                             cmd_data["application_command"]["version"] = meta["version"]
                             cmd_data["application_command"]["id"] = str(meta["id"])
-                            status, body = await interact(token, payload, with_response=True,
-                                                          tag=f" cmd2 ch={cid}")
+                            started = time.monotonic()
+                            status, body = await interact(token, payload, tag=f" cmd2 ch={cid}")
 
-                    msg = (body or {}).get("data") or {}
-                    mid = msg.get("id")
-                    custom_id = find_custom_id(msg)
-                    if status >= 300 or not mid or not custom_id:
-                        print(f"[extspam] ch={cid} パネル取得失敗 status={status} keys={list(msg)[:8]}")
+                    if status >= 300:
+                        print(f"[extspam] ch={cid} コマンド失敗 status={status}")
+                        stats["fail"] += presses
+                        stats["done"] += presses
+                        bad[cid] = bad.get(cid, 0) + presses
+                        return
+
+                    # /spam が記録したパネルIDを待つ
+                    mid = None
+                    for _ in range(PANEL_POLL_TRIES):
+                        hit = LAST_PANEL.get(cid)
+                        if hit and hit[0] >= started:
+                            mid = hit[1]
+                            break
+                        await asyncio.sleep(PANEL_POLL_WAIT)
+                    if mid is None:
+                        print(f"[extspam] ch={cid} パネルID未取得")
                         stats["fail"] += presses
                         stats["done"] += presses
                         bad[cid] = bad.get(cid, 0) + presses
@@ -1862,7 +1869,7 @@ def mention_of(interaction: discord.Interaction, arg: Optional[str]) -> bool:
     return bool(cfg(interaction.user.id)["mention"])
 
 # ==============================
-# /spam（即応答）
+# /spam
 # ==============================
 @tree.command(name="spam", description="このチャンネルに送信（seed専用・1回6通・ボタン連打で増やせる）")
 @app_commands.allowed_installs(guilds=True, users=True)
@@ -1870,10 +1877,10 @@ def mention_of(interaction: discord.Interaction, arg: Optional[str]) -> bool:
 @app_commands.describe(everyone="@everyone の扱い（未指定＝自分の設定）")
 @app_commands.choices(everyone=MENTION_CHOICES)
 async def cmd_spam(interaction: discord.Interaction, everyone: Optional[str] = None):
-    # defer しない（外部から叩かれたとき type4 でメッセージIDを返すため）
+    # defer しない（パネルのメッセージIDを /extspam に渡すため）
     mention = mention_of(interaction, everyone)
     c = cfg(interaction.user.id)
-    await panel(
+    msg = await panel(
         interaction,
         f"🤓 **ボタンで送信**（1回 {want_count(interaction.user.id)}通・連打可）\n"
         f"📋 @everyone: {'つける' if mention else 'つけない'}\n"
@@ -1881,6 +1888,8 @@ async def cmd_spam(interaction: discord.Interaction, everyone: Optional[str] = N
         f"-# 経路: 🛰 seed（ユーザートークンで全chに送るなら `/tokenspam`）",
         SpamView(interaction.user.id, mention),
     )
+    if msg is not None:
+        LAST_PANEL[interaction.channel_id] = (time.monotonic(), int(msg.id))
 
 # ==============================
 # /bomb
@@ -2385,7 +2394,6 @@ async def _slow_setup():
         print(f"[ready] 同期 {len(synced)}件")
     except Exception as e:
         print(f"[ready] 同期失敗: {type(e).__name__}: {e}")
-    # 同期後の実バージョンを REST から取り直す
     await refresh_cmd_meta(["spam"])
 
 @bot.event
